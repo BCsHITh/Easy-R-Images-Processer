@@ -1,6 +1,6 @@
 """
 功能面板基类
-所有功能面板继承此类，保证统一布局
+所有功能面板继承此类,保证统一布局
 """
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QSplitter
 from PySide6.QtCore import Signal, Qt
@@ -12,8 +12,8 @@ class BasePanel(QWidget):
     """功能面板基类"""
 
     # 信号
-    log_signal = Signal(str, str)  # 消息，级别
-    progress_signal = Signal(int, str)  # 进度值，文本
+    log_signal = Signal(str, str)  # 消息,级别
+    progress_signal = Signal(int, str)  # 进度值,文本
     completed_signal = Signal(object)  # 结果数据
 
     def __init__(self, title, parent=None, with_preview=True):
@@ -35,27 +35,28 @@ class BasePanel(QWidget):
         layout.addWidget(title_label)
 
         if self.with_preview:
-            # 主分割器（左侧工具 + 右侧预览）
+            # 主分割器(左侧工具 + 右侧预览)
             splitter = QSplitter(Qt.Horizontal)
 
-            # 左侧：工具面板
+            # 左侧:工具面板
             self.tool_panel = self._create_tool_panel()
             splitter.addWidget(self.tool_panel)
 
-            # 右侧：图像预览
+            # 右侧:图像预览
             self.preview_panel = self._create_preview_panel()
             splitter.addWidget(self.preview_panel)
 
+            # 设置拉伸因子,使左右两侧能合理分配空间
             splitter.setStretchFactor(0, 1)
-            splitter.setStretchFactor(1, 2)
+            splitter.setStretchFactor(1, 3)
 
             layout.addWidget(splitter)
         else:
-            # 无预览模式：工具面板占满
+            # 无预览模式:工具面板占满
             self.tool_panel = self._create_tool_panel()
             layout.addWidget(self.tool_panel)
 
-        # 底部：日志
+        # 底部:日志
         self.log_viewer = LogViewer()
         layout.addWidget(self.log_viewer)
 
@@ -63,7 +64,7 @@ class BasePanel(QWidget):
         self.log_signal.connect(self.log_viewer.append_log)
 
     def _create_tool_panel(self):
-        """创建工具面板（子类实现）"""
+        """创建工具面板(子类实现)"""
         raise NotImplementedError("子类必须实现 _create_tool_panel")
 
     def _create_preview_panel(self):
@@ -71,6 +72,7 @@ class BasePanel(QWidget):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.image_viewer = ImageViewer()
         layout.addWidget(self.image_viewer)
@@ -86,7 +88,7 @@ class BasePanel(QWidget):
         self.progress_signal.emit(value, text)
 
     def on_completed(self, result):
-        """处理完成（子类可重写）"""
+        """处理完成(子类可重写)"""
         pass
 
     def reset(self):

@@ -1,6 +1,6 @@
 """
 功能像 fMRI 处理核心模块
-实现运动校正、BOLD 平均化、BOLD-T1 配准等功能
+方向一致性彻底修复版（LIP 标准）
 """
 import logging
 from pathlib import Path
@@ -10,7 +10,6 @@ import numpy as np
 import gc
 import time
 import os
-import tempfile
 import shutil
 
 try:
@@ -21,8 +20,10 @@ except ImportError:
 
 try:
     import nibabel as nib
+    from nibabel import orientations
 except ImportError:
     nib = None
+    orientations = None
     logging.warning("nibabel 未安装，部分功能将不可用")
 
 try:
@@ -40,12 +41,18 @@ class ProcessingMode(Enum):
 
 
 class FunctionalProcessor:
-    """功能像处理器（内存优化版）"""
+    """功能像处理器（方向一致性修复版）"""
 
-    def __init__(self):
+    def __init__(self, target_direction: str = "LIP"):
+        """
+        Args:
+            target_direction: 目标标准方向，默认 "LIP"（与您的数据一致）
+        """
         self.logger = logging.getLogger("ERP.Functional")
         self._check_ants()
         self._check_nibabel()
+        self.target_direction = target_direction.upper().strip()
+        self.logger.info(f"目标方向标准：{self.target_direction}")
 
     def _check_ants(self):
         """检查 ANTsPy 是否可用"""
@@ -61,10 +68,15 @@ class FunctionalProcessor:
         """显式清理 ANTs 图像对象"""
         if img is not None:
             try:
+                # ✅ 尝试释放 numpy 数组
+                if hasattr(img, '_numpy_array'):
+                    del img._numpy_array
+                # ✅ 删除对象
                 del img
+                # ✅ 强制垃圾回收
+                gc.collect()
             except:
                 pass
-            gc.collect()
 
     def _close_nibabel_file(self, nii):
         """显式关闭 nibabel 文件句柄"""
@@ -78,40 +90,165 @@ class FunctionalProcessor:
                 pass
             gc.collect()
 
+    def _get_orientation_code(self, nii_or_path) -> str:
+        """获取 NIfTI 图像的方向编码（如 'LIP'）"""
+        if isinstance(nii_or_path, str):
+            nii = nib.load(nii_or_path)
+        else:
+            nii = nii_or_path
+        code = ''.join(nib.orientations.aff2axcodes(nii.affine))
+        if isinstance(nii_or_path, str):
+            self._close_nibabel_file(nii)
+        return code.strip()
+
     def _get_direction_3x3_from_nibabel(self, nii):
-        """从 nibabel NIfTI 提取 3x3 方向矩阵（正确处理 zooms）"""
+        """
+        从 nibabel NIfTI 提取 3x3 方向矩阵
+
+        ✅ 修复：移除 SVD 正交化，保留原始方向信息
+        """
         affine = nii.affine
         zooms = nii.header.get_zooms()[:3]
         rotation = affine[:3, :3].copy()
-        # 用 zooms 归一化而非列向量范数（避免 shear 导致的畸变）
+
+        # 用 zooms 归一化（关键：不修改原始方向关系）
         for i in range(3):
             if zooms[i] > 1e-10:
                 rotation[:, i] /= zooms[i]
 
-        # 修改：SVD 正交化方向矩阵，消除拉伸
-        U, _, Vt = np.linalg.svd(rotation)
-        rotation = np.dot(U, Vt)
+        # ✅ 修复：移除 SVD 正交化！保留原始方向信息
+        # U, _, Vt = np.linalg.svd(rotation)
+        # rotation = np.dot(U, Vt)
 
         return rotation
-    # def _get_direction_3x3_from_nibabel(self, nii):
-    #     """从 nibabel NIfTI 提取 3x3 方向矩阵（保持正交并恢复 voxel size）"""
-    #     affine = nii.affine
-    #     zooms = np.array(nii.header.get_zooms()[:3], dtype=np.float64)  # ← 确保是 ndarray
-    #     rotation = affine[:3, :3].copy()
-    #
-    #     # 用 zooms 归一化
-    #     for i in range(3):
-    #         if zooms[i] > 1e-10:
-    #             rotation[:, i] /= zooms[i]
-    #
-    #     # SVD 正交化方向矩阵
-    #     U, _, Vt = np.linalg.svd(rotation)
-    #     rotation = np.dot(U, Vt)
-    #
-    #     # 乘回 voxel size，保证列向量长度与实际 spacing 一致
-    #     rotation = rotation * zooms[np.newaxis, :]  # (1,3) 和 (3,3) 列对应
-    #
-    #     return rotation
+
+    def _save_nifti_with_correct_header(self, data, affine, output_path,
+                                        reference_header=None):
+        """
+        保存 NIfTI 时正确设置 qform/sform
+
+        ✅ 关键修复：确保方向信息正确写入头文件
+        """
+        header = nib.Nifti1Header()
+        if reference_header is not None:
+            header = reference_header.copy()
+
+        header.set_data_dtype(np.float32)
+
+        # 设置 pixdim
+        zooms = np.sqrt(np.sum(affine[:3, :3]**2, axis=0))
+        header['pixdim'][1:4] = zooms
+
+        nii = nib.Nifti1Image(data.astype(np.float32), affine, header=header)
+
+        # ✅ 关键：设置 qform 和 sform
+        nii.header.set_qform(affine, code=1)  # 1 = NIFTI_XFORM_SCANNER_ANAT
+        nii.header.set_sform(affine, code=1)
+
+        nib.save(nii, output_path)
+
+        # 验证
+        verify_nii = nib.load(output_path)
+        verify_code = self._get_orientation_code(verify_nii)
+        self._close_nibabel_file(verify_nii)
+
+        self.logger.info(f"  保存完成：{output_path}")
+        self.logger.info(f"  验证方向：{verify_code}")
+
+        return verify_code
+
+    def _check_and_reorient_to_target(self, nii_path: str, output_path: str,
+                                      target_orientation: str) -> tuple:
+        """
+        检查并统一方向到目标方向（动态）
+        """
+        nii = nib.load(nii_path)
+        current_orientation = self._get_orientation_code(nii)
+        self._close_nibabel_file(nii)
+
+        self.logger.info(f"检查方向：{nii_path}")
+        self.logger.info(f"  当前方向：{current_orientation}")
+        self.logger.info(f"  目标方向：{target_orientation}")
+
+        # ✅ 修复：比较时确保无空格
+        if current_orientation.strip() == target_orientation.strip():
+            self.logger.info(f"  方向一致，直接复制")
+            shutil.copy(nii_path, output_path)
+            return output_path, False, current_orientation
+
+        # 需要重定向
+        self.logger.info(f"  需要重定向到 {target_orientation}")
+        # 调用内部重定向函数，传入目标方向
+        return self._reorient_to_target(nii_path, output_path, target_orientation), True, current_orientation
+
+    def _reorient_to_target(self, nii_path: str, output_path: str,
+                           target_orientation: str) -> str:
+        """
+        将图像重定向到目标方向
+        """
+        self.logger.info(f"重定向到 {target_orientation}: {nii_path}")
+
+        nii = nib.load(nii_path)
+        data = np.asanyarray(nii.dataobj).astype(np.float32)
+        original_affine = nii.affine.copy()
+        original_header = nii.header.copy()
+
+        current_orientation = self._get_orientation_code(nii)
+
+        # ✅ 修复：去除空格，避免 axcodes2ornt 报错
+        current_ornt = orientations.axcodes2ornt(current_orientation.strip())
+        target_ornt = orientations.axcodes2ornt(target_orientation.strip())
+
+        transform = orientations.ornt_transform(current_ornt, target_ornt)
+
+        # 应用方向变换
+        reoriented_data = orientations.apply_orientation(data, transform)
+
+        # 计算新的 affine
+        new_affine = orientations.inv_ornt_aff(transform, data.shape) @ original_affine
+
+        # 创建新的 NIfTI 图像
+        new_nii = nib.Nifti1Image(
+            reoriented_data,
+            new_affine,
+            header=original_header
+        )
+
+        # 设置 qform 和 sform
+        new_nii.header.set_qform(new_affine, code=1)
+        new_nii.header.set_sform(new_affine, code=1)
+        new_nii.header.set_data_dtype(np.float32)
+
+        # 保存
+        nib.save(new_nii, output_path)
+
+        # 验证
+        verify_nii = nib.load(output_path)
+        verify_orientation = self._get_orientation_code(verify_nii)
+        self._close_nibabel_file(verify_nii)
+
+        if verify_orientation.strip() != target_orientation.strip():
+            self.logger.warning(f"  ⚠️ 方向验证失败：期望 {target_orientation}, 实际 {verify_orientation}")
+        else:
+            self.logger.info(f"  ✅ 方向重定向完成")
+
+        return output_path
+
+    def _verify_direction_consistency(self, path1: str, path2: str,
+                                      path1_name: str = "文件 1",
+                                      path2_name: str = "文件 2") -> bool:
+        """验证两个文件的方向一致性"""
+        orient1 = self._get_orientation_code(path1)
+        orient2 = self._get_orientation_code(path2)
+
+        consistent = (orient1 == orient2)
+
+        if not consistent:
+            self.logger.warning(f"⚠️ {path1_name}({orient1}) 与 {path2_name}({orient2}) 方向不一致！")
+        else:
+            self.logger.info(f"✅ {path1_name} 与 {path2_name} 方向一致：{orient1}")
+
+        return consistent
 
     def _resample_template(
             self,
@@ -120,7 +257,7 @@ class FunctionalProcessor:
             output_path: str,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> str:
-        """重采样模板到目标分辨率（保持正交方向矩阵）"""
+        """重采样模板到目标分辨率（保持方向一致性）"""
         self.logger.info(f"重采样模板：{target_resolution}mm 各向同性")
 
         try:
@@ -134,10 +271,14 @@ class FunctionalProcessor:
             nii = nib.load(template_path)
             data = np.asanyarray(nii.dataobj)
             original_affine = nii.affine.copy()
+            original_header = nii.header.copy()
             original_zooms = nii.header.get_zooms()[:3]
+            original_orientation = self._get_orientation_code(nii)
 
             self.logger.info(f"  原始形状：{data.shape}")
             self.logger.info(f"  原始分辨率：{original_zooms}")
+            self.logger.info(f"  原始方向：{original_orientation}")
+            self._close_nibabel_file(nii)
 
             target_res = float(target_resolution)
 
@@ -152,17 +293,17 @@ class FunctionalProcessor:
             resampled_data = zoom(data, scale_factors, order=1)
             self.logger.info(f"  重采样后形状：{resampled_data.shape}")
 
-            # 构建正交 Affine
+            # ✅ 修复：构建新 Affine（移除 SVD 正交化）
             translation = original_affine[:3, 3].copy()
             rotation = original_affine[:3, :3].copy()
+
+            # 归一化 rotation 矩阵的列向量
             for i in range(3):
                 norm = np.linalg.norm(rotation[:, i])
                 if norm > 1e-10:
                     rotation[:, i] /= norm
 
-            # SVD 正交化
-            U, S, Vt = np.linalg.svd(rotation)
-            rotation = np.dot(U, Vt)
+            # ✅ 不再做 SVD 正交化，保留原始方向关系
 
             new_zoom_matrix = np.diag([target_res, target_res, target_res])
             new_affine = np.eye(4)
@@ -173,23 +314,12 @@ class FunctionalProcessor:
             if progress_callback:
                 progress_callback(80, "保存重采样模板...")
 
-            new_header = nib.Nifti1Header()
-            new_header.set_data_dtype(np.float32)
-            new_header['pixdim'][1:4] = target_res
+            # ✅ 使用修复后的保存函数
+            verify_code = self._save_nifti_with_correct_header(
+                resampled_data, new_affine, output_path, original_header)
 
-            new_nii = nib.Nifti1Image(
-                resampled_data.astype(np.float32),
-                new_affine,
-                header=new_header
-            )
-
-            nib.save(new_nii, output_path)
-
-            # 验证输出
-            verify_nii = nib.load(output_path)
-            self.logger.info(f"  验证形状：{verify_nii.shape}")
-            self.logger.info(f"  验证分辨率：{verify_nii.header.get_zooms()[:3]}")
-            self._close_nibabel_file(verify_nii)
+            self.logger.info(f"  验证形状：{resampled_data.shape}")
+            self.logger.info(f"  验证方向：{verify_code}")
 
             if progress_callback:
                 progress_callback(100, "模板重采样完成")
@@ -211,27 +341,18 @@ class FunctionalProcessor:
             secondary_transforms: Optional[List[str]] = None,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> Dict:
-        """
-        应用变换到 4D BOLD 数据（支持变换链串联）
-
-        Args:
-            bold_path: BOLD 文件路径
-            transform_prefix: BOLD->T1 变换文件前缀
-            template_path: 目标模板路径
-            output_path: 输出路径
-            target_resolution: 目标分辨率
-            secondary_transforms: T1->模板的变换文件列表（由外部结构像配准生成）
-            progress_callback: 进度回调
-        """
+        """应用变换到 4D BOLD 数据（内存优化终极版）"""
         self.logger.info(f"应用变换到 4D BOLD: {bold_path}")
 
+        # 提前定义所有资源变量
         bold_nii = None
         template_nii = None
         template = None
         transformed_mm = None
-        temp_output_path = None  # ← 在 try 外初始化
+        temp_output_path = None
         volume_img = None
         transformed_img = None
+        bold_dataobj = None
 
         try:
             # ========== 1. 标准化路径 ==========
@@ -240,18 +361,30 @@ class FunctionalProcessor:
             output_path = str(Path(output_path).absolute())
             transform_prefix = str(Path(transform_prefix).absolute())
 
-            # ========== 2. 加载模板（优化内存管理） ==========
+            if secondary_transforms is None:
+                secondary_transforms = []
+
+            # ========== 2. 加载模板元数据（立即关闭） ==========
             if progress_callback:
-                progress_callback(0, "加载模板...")
+                progress_callback(0, "加载模板元数据...")
 
             template_nii = nib.load(template_path)
             template_zooms = template_nii.header.get_zooms()[:3]
             template_affine = template_nii.affine.copy()
             template_shape = template_nii.shape[:3]
+            template_orientation = self._get_orientation_code(template_nii)
+
+            self.logger.info(f"  模板方向：{template_orientation}")
+            self.logger.info(f"  目标空间形状：{template_shape}")
+            self.logger.info(f"  目标分辨率：{template_zooms}")
+
+            # ✅ 关键：立即关闭 nibabel 文件句柄
+            self._close_nibabel_file(template_nii)
+            template_nii = None
 
             actual_template_path = template_path
 
-            # 只有在没有预生成变换时，才允许降采样模板
+            # 如果需要重采样模板（逻辑保持不变）
             if target_resolution and secondary_transforms is None:
                 current_resolution = min(template_zooms)
                 if current_resolution < target_resolution * 0.8:
@@ -271,64 +404,63 @@ class FunctionalProcessor:
                                                                              t) if progress_callback else None
                         )
 
-                    self._close_nibabel_file(template_nii)
-                    template_nii = nib.load(temp_resampled_path)
-                    template_zooms = template_nii.header.get_zooms()[:3]
-                    template_affine = template_nii.affine.copy()
-                    template_shape = template_nii.shape[:3]
                     actual_template_path = temp_resampled_path
+                    # 更新模板信息
+                    template_nii_check = nib.load(temp_resampled_path)
+                    template_zooms = template_nii_check.header.get_zooms()[:3]
+                    template_affine = template_nii_check.affine.copy()
+                    template_shape = template_nii_check.shape[:3]
+                    self._close_nibabel_file(template_nii_check)
+                    template_nii_check = None
 
-            self.logger.info(f"  目标空间形状：{template_shape}")
-            self.logger.info(f"  目标分辨率：{template_zooms}")
+            # ✅ 关键：延迟加载 ANTs 模板，直到真正需要
+            # 先不加载 template = ants.image_read(...)
 
-            # 读取模板图像 (ANTs)
+            # ========== 3. 加载 BOLD 元数据（立即关闭） ==========
             if progress_callback:
-                progress_callback(5, "转换模板为 ANTs 格式...")
-
-            template = ants.image_read(actual_template_path)
-            self._close_nibabel_file(template_nii)
-            template_nii = None
-            gc.collect()
-
-            # ========== 3. 加载 BOLD（使用 dataobj 延迟加载） ==========
-            if progress_callback:
-                progress_callback(8, "加载 BOLD 数据...")
+                progress_callback(8, "加载 BOLD 元数据...")
 
             bold_nii = nib.load(bold_path)
             bold_dataobj = bold_nii.dataobj
             n_timepoints = bold_dataobj.shape[3]
+            bold_orientation = self._get_orientation_code(bold_nii)
 
-            self.logger.info(f"  BOLD 方向：{''.join(nib.orientations.aff2axcodes(bold_nii.affine))}")
+            self.logger.info(f"  BOLD 方向：{bold_orientation}")
             self.logger.info(f"  BOLD 形状：{bold_dataobj.shape}")
+            self.logger.info(f"  时间点数：{n_timepoints}")
 
-            # 获取几何信息（提前获取，避免重复访问）
+            # 提前获取几何信息
             origin_3d = list(bold_nii.header.get_best_affine()[:3, 3])
             spacing_3d = list(bold_nii.header.get_zooms()[:3])
-            direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)  # ← 使用修复后的函数
+            direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+
+            # ✅ 关键：立即关闭 nibabel 文件句柄（dataobj 仍可用）
+            self._close_nibabel_file(bold_nii)
+            bold_nii = None
+
+            # ✅ 强制垃圾回收
+            gc.collect()
 
             # ========== 4. 验证并构建变换链 ==========
             transform_files = []
 
-            # 添加 BOLD->T1 变换
             for suffix in ['_affine.mat', '_warp.nii.gz']:
                 tf = f"{transform_prefix}{suffix}"
                 if Path(tf).exists():
                     transform_files.append(str(Path(tf).absolute()))
                     self.logger.info(f"  ✅ BOLD->T1 变换：{transform_files[-1]}")
 
-            # 添加 T1->模板变换（如果提供）
             if secondary_transforms:
                 for tf in secondary_transforms:
                     if Path(tf).exists():
                         transform_files.append(str(Path(tf).absolute()))
                         self.logger.info(f"  ✅ T1->模板变换：{transform_files[-1]}")
-                    else:
-                        self.logger.warning(f"  ⚠️ 变换文件不存在：{tf}")
 
             if not transform_files:
                 raise ValueError(f"未找到任何变换文件：{transform_prefix}*")
 
-            time.sleep(0.5)
+            # ✅ 强制垃圾回收
+            gc.collect()
 
             # ========== 5. 创建内存映射文件 ==========
             temp_output_path = output_path.replace('.nii.gz', '_temp.nii')
@@ -336,6 +468,7 @@ class FunctionalProcessor:
                 temp_output_path = output_path + '.temp'
 
             self.logger.info(f"  创建内存映射文件：{temp_output_path}")
+            self.logger.info(f"  预计大小：{np.prod(template_shape + (n_timepoints,)) * 4 / (1024 ** 2):.2f} MB")
 
             transformed_mm = np.memmap(
                 temp_output_path,
@@ -344,26 +477,45 @@ class FunctionalProcessor:
                 shape=(template_shape[0], template_shape[1], template_shape[2], n_timepoints)
             )
 
-            # ========== 6. 流式处理循环（优化内存） ==========
+            # ✅ 关键：现在才加载 ANTs 模板（在 memmap 创建后）
+            if progress_callback:
+                progress_callback(9, "加载 ANTs 模板...")
+
+            template = ants.image_read(actual_template_path)
+            gc.collect()
+
+            # ========== 6. 流式处理循环（严格内存控制） ==========
+            self.logger.info("  开始流式处理...")
+
+            import psutil
+            process = psutil.Process()
+
             for i in range(n_timepoints):
                 if progress_callback:
-                    progress_callback(10 + int(80 * i / n_timepoints), f"变换时间点 {i + 1}/{n_timepoints}...")
+                    progress_callback(10 + int(80 * i / n_timepoints),
+                                      f"变换时间点 {i + 1}/{n_timepoints}...")
+
+                volume_data = None
+                volume_img = None
+                transformed_img = None
 
                 try:
-                    # 读取单个体积（立即转换为 float32）
+                    # ✅ 逐帧加载数据
                     volume_data = np.asarray(bold_dataobj[:, :, :, i]).astype(np.float32)
 
-                    # 创建 ANTs 图像
+                    # ✅ 创建 ANTs 图像
                     volume_img = ants.from_numpy(
                         volume_data,
                         origin=origin_3d,
                         spacing=spacing_3d,
                         direction=direction_3d
                     )
+
+                    # ✅ 立即删除 numpy 数组
                     del volume_data
                     volume_data = None
 
-                    # 应用变换链
+                    # ✅ 应用变换
                     transformed_img = ants.apply_transforms(
                         fixed=template,
                         moving=volume_img,
@@ -372,52 +524,58 @@ class FunctionalProcessor:
                         verbose=False
                     )
 
-                    # 写入内存映射
+                    # ✅ 写入内存映射
                     transformed_mm[:, :, :, i] = transformed_img.numpy()
 
-                    # 立即清理
-                    self._cleanup_ants_image(volume_img)
-                    volume_img = None
-                    self._cleanup_ants_image(transformed_img)
-                    transformed_img = None
+                    # ✅ 立即清理 ANTs 对象
+                    if volume_img is not None:
+                        self._cleanup_ants_image(volume_img)
+                        volume_img = None
 
-                    # 定期刷新和垃圾回收
-                    if i % 50 == 0 or i == n_timepoints - 1:
+                    if transformed_img is not None:
+                        self._cleanup_ants_image(transformed_img)
+                        transformed_img = None
+
+                    # ✅ 定期刷新和垃圾回收（更频繁）
+                    if i % 10 == 0 or i == n_timepoints - 1:
                         transformed_mm.flush()
                         gc.collect()
+
+                        # ✅ 打印内存使用情况
+                        if i % 20 == 0:
+                            mem_mb = process.memory_info().rss / 1024 / 1024
+                            self.logger.info(f"    时间点 {i}/{n_timepoints}, 内存：{mem_mb:.0f} MB")
 
                 except Exception as e:
                     self.logger.error(f"  时间点 {i} 变换失败：{e}")
                     transformed_mm[:, :, :, i] = 0
 
-                    # 异常时也要清理
+                    # ✅ 异常时也要清理
                     if volume_img is not None:
                         self._cleanup_ants_image(volume_img)
                         volume_img = None
                     if transformed_img is not None:
                         self._cleanup_ants_image(transformed_img)
                         transformed_img = None
-                    gc.collect()
 
-            # 刷新内存映射
+                    gc.collect()
+                    raise
+
+            # ✅ 最终刷新
             if transformed_mm is not None:
                 transformed_mm.flush()
 
-            self.logger.info(f"  ✅ 流式写入完成")
-
-            # ========== 7. 写入 NIfTI 头信息 ==========
-            self.logger.info(f"  写入 NIfTI 头信息...")
-
-            output_header = nib.Nifti1Header()
-            output_header.set_data_dtype(np.float32)
-            output_header['pixdim'][1:4] = template_zooms
-
-            # 先删除 memmap 引用，再保存
+            # ✅ 立即删除 memmap 引用
             del transformed_mm
             transformed_mm = None
-            gc.collect()
 
-            # 从文件重新加载为只读 memmap
+            gc.collect()
+            self.logger.info("  ✅ 流式写入完成")
+
+            # ========== 7. 写入 NIfTI 头信息 ==========
+            self.logger.info("  写入 NIfTI 头信息...")
+
+            # ✅ 重新打开内存映射用于读取
             readonly_mm = np.memmap(
                 temp_output_path,
                 dtype=np.float32,
@@ -425,17 +583,32 @@ class FunctionalProcessor:
                 shape=(template_shape[0], template_shape[1], template_shape[2], n_timepoints)
             )
 
+            output_header = nib.Nifti1Header()
+            output_header.set_data_dtype(np.float32)
+            output_header['pixdim'][1:4] = template_zooms
+
             output_img = nib.Nifti1Image(
                 readonly_mm,
                 template_affine,
                 header=output_header
             )
 
+            output_img.header.set_qform(template_affine, code=1)
+            output_img.header.set_sform(template_affine, code=1)
+
             nib.save(output_img, output_path)
 
+            # ✅ 清理
             del readonly_mm
             readonly_mm = None
+            del output_img
+            output_img = None
+
             gc.collect()
+
+            # ✅ 验证输出方向
+            output_orientation = self._get_orientation_code(output_path)
+            self.logger.info(f"  输出方向：{output_orientation}")
 
             if progress_callback:
                 progress_callback(100, "变换应用完成")
@@ -445,7 +618,9 @@ class FunctionalProcessor:
             return {
                 "success": True,
                 "output_path": output_path,
-                "n_timepoints": n_timepoints
+                "n_timepoints": n_timepoints,
+                "output_orientation": output_orientation,
+                "template_orientation": template_orientation
             }
 
         except Exception as e:
@@ -455,13 +630,10 @@ class FunctionalProcessor:
         finally:
             self.logger.info("  清理资源...")
 
-            # ← 统一清理：确保 flush 在 del 之前
+            # ✅ 清理所有资源
             if transformed_mm is not None:
                 try:
                     transformed_mm.flush()
-                except:
-                    pass
-                try:
                     del transformed_mm
                 except:
                     pass
@@ -470,20 +642,16 @@ class FunctionalProcessor:
             if template is not None:
                 self._cleanup_ants_image(template)
                 template = None
+
             if bold_nii is not None:
                 self._close_nibabel_file(bold_nii)
                 bold_nii = None
+
             if template_nii is not None:
                 self._close_nibabel_file(template_nii)
                 template_nii = None
-            if volume_img is not None:
-                self._cleanup_ants_image(volume_img)
-                volume_img = None
-            if transformed_img is not None:
-                self._cleanup_ants_image(transformed_img)
-                transformed_img = None
 
-            # ← 统一清理临时文件（在 finally 中确保执行）
+            # ✅ 清理临时文件
             if temp_output_path and os.path.exists(temp_output_path):
                 try:
                     os.remove(temp_output_path)
@@ -491,9 +659,14 @@ class FunctionalProcessor:
                 except Exception as e:
                     self.logger.warning(f"  清理临时文件失败：{e}")
 
+            # ✅ 强制垃圾回收
             gc.collect()
-            self.logger.info("  资源清理完成")
 
+            if 'psutil' in globals() or 'psutil' in locals():
+                import psutil
+                process = psutil.Process()
+                mem_mb = process.memory_info().rss / 1024 / 1024
+                self.logger.info(f"  资源清理完成，当前内存：{mem_mb:.0f} MB")
 
     def motion_correction(
             self,
@@ -502,17 +675,14 @@ class FunctionalProcessor:
             reference_volume: int = 0,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> Dict:
-        """
-        运动校正（内存优化版）
-        使用 memmap 避免 4D 数据全量加载
-        """
+        """运动校正（方向一致性修复版）"""
         self.logger.info(f"运动校正：{bold_path}")
 
         bold_nii = None
         reference_img = None
         volume_img = None
         corrected_mm = None
-        temp_output_path = None  # ← 在 try 外初始化
+        temp_output_path = None
         volume_data = None
 
         try:
@@ -524,13 +694,18 @@ class FunctionalProcessor:
                 raise ValueError(f"BOLD 数据必须是 4D，当前形状：{bold_dataobj.shape}")
 
             n_timepoints = bold_dataobj.shape[3]
+            bold_orientation = self._get_orientation_code(bold_nii)
+
             self.logger.info(f"  时间点数：{n_timepoints}")
             self.logger.info(f"  原始形状：{bold_dataobj.shape}")
+            self.logger.info(f"  原始方向：{bold_orientation}")
 
             # 获取几何信息
             origin_3d = list(bold_nii.header.get_best_affine()[:3, 3])
             spacing_3d = list(bold_nii.header.get_zooms()[:3])
-            direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)  # ← 使用修复后的函数
+            direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+            original_affine = bold_nii.affine.copy()
+            original_header = bold_nii.header.copy()
 
             # ========== 2. 提取参考体积 ==========
             if progress_callback:
@@ -564,7 +739,8 @@ class FunctionalProcessor:
             # ========== 4. 逐帧配准 ==========
             for i in range(n_timepoints):
                 if progress_callback:
-                    progress_callback(10 + int(80 * i / n_timepoints), f"校正时间点 {i + 1}/{n_timepoints}...")
+                    progress_callback(10 + int(80 * i / n_timepoints),
+                                      f"校正时间点 {i + 1}/{n_timepoints}...")
 
                 try:
                     volume_data = np.asarray(bold_dataobj[:, :, :, i]).astype(np.float32)
@@ -612,24 +788,20 @@ class FunctionalProcessor:
                         self._cleanup_ants_image(volume_img)
                         volume_img = None
 
-            # 刷新内存映射
             if corrected_mm is not None:
                 corrected_mm.flush()
 
             # ========== 5. 保存结果 ==========
+            self.logger.info(f"  保存结果...")
+
             output_header = nib.Nifti1Header()
             output_header.set_data_dtype(np.float32)
             output_header['pixdim'][1:4] = list(bold_nii.header.get_zooms()[:3])
 
-            output_affine = bold_nii.affine.copy()
-            output_header_obj = bold_nii.header.copy()
-
-            # 先删除 memmap 引用
             del corrected_mm
             corrected_mm = None
             gc.collect()
 
-            # 从文件重新加载为只读 memmap
             readonly_mm = np.memmap(
                 temp_output_path,
                 dtype=np.float32,
@@ -637,18 +809,30 @@ class FunctionalProcessor:
                 shape=bold_dataobj.shape
             )
 
+            # ✅ 修复：使用正确的方法保存，设置 qform/sform
             output_img = nib.Nifti1Image(
                 readonly_mm,
-                output_affine,
-                header=output_header_obj
+                original_affine,
+                header=original_header
             )
-            output_img.header.set_data_dtype(np.float32)
+
+            # ✅ 关键：设置 qform/sform
+            output_img.header.set_qform(original_affine, code=1)
+            output_img.header.set_sform(original_affine, code=1)
 
             nib.save(output_img, output_path)
 
             del readonly_mm
             readonly_mm = None
             gc.collect()
+
+            # ✅ 验证输出方向
+            output_orientation = self._get_orientation_code(output_path)
+            self.logger.info(f"  输出方向：{output_orientation}")
+            self.logger.info(f"  输入方向：{bold_orientation}")
+
+            if output_orientation != bold_orientation:
+                self.logger.warning(f"  ⚠️ 输出方向与输入不一致！")
 
             if progress_callback:
                 progress_callback(100, "运动校正完成")
@@ -660,7 +844,7 @@ class FunctionalProcessor:
                 "output_path": output_path,
                 "n_timepoints": n_timepoints,
                 "reference_volume": reference_volume,
-                "orientation": ''.join(nib.orientations.aff2axcodes(output_affine))
+                "orientation": output_orientation
             }
 
         except Exception as e:
@@ -668,7 +852,6 @@ class FunctionalProcessor:
             raise
 
         finally:
-            # ← 统一清理：确保 flush 在 del 之前
             if corrected_mm is not None:
                 try:
                     corrected_mm.flush()
@@ -680,7 +863,6 @@ class FunctionalProcessor:
                     pass
                 corrected_mm = None
 
-            # ← 统一清理临时文件
             if temp_output_path and os.path.exists(temp_output_path):
                 try:
                     os.remove(temp_output_path)
@@ -709,7 +891,7 @@ class FunctionalProcessor:
             output_path: str,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> Dict:
-        """BOLD 平均化（内存优化版）"""
+        """BOLD 平均化（方向一致性修复版）"""
         self.logger.info(f"BOLD 平均化：{bold_path}")
 
         bold_nii = None
@@ -721,12 +903,14 @@ class FunctionalProcessor:
 
             bold_nii = nib.load(bold_path)
             bold_dataobj = bold_nii.dataobj
+            bold_orientation = self._get_orientation_code(bold_nii)
 
             if len(bold_dataobj.shape) != 4:
                 raise ValueError(f"BOLD 数据必须是 4D，当前形状：{bold_dataobj.shape}")
 
             n_timepoints = bold_dataobj.shape[3]
             self.logger.info(f"  时间点数：{n_timepoints}")
+            self.logger.info(f"  输入方向：{bold_orientation}")
 
             if progress_callback:
                 progress_callback(30, f"计算平均图像 ({n_timepoints} 时间点)...")
@@ -753,34 +937,38 @@ class FunctionalProcessor:
             origin_3d = list(bold_nii.header.get_best_affine()[:3, 3])
             spacing_3d = list(bold_nii.header.get_zooms()[:3])
             direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
-
-            mean_img = ants.from_numpy(
-                mean_data,
-                origin=origin_3d,
-                spacing=spacing_3d,
-                direction=direction_3d
-            )
-
-            del mean_data
-            mean_data = None
-            gc.collect()
+            original_affine = bold_nii.affine.copy()
+            original_header = bold_nii.header.copy()
 
             if progress_callback:
                 progress_callback(80, "保存平均图像...")
 
-            ants.image_write(mean_img, output_path)
-            self._cleanup_ants_image(mean_img)
-            mean_img = None
+            # ✅ 修复：使用 nibabel 保存，设置正确的 qform/sform
+            self._save_nifti_with_correct_header(
+                mean_data,
+                original_affine,
+                output_path,
+                original_header
+            )
 
             if progress_callback:
                 progress_callback(100, "BOLD 平均化完成")
+
+            # ✅ 验证输出方向
+            output_orientation = self._get_orientation_code(output_path)
+            self.logger.info(f"  输出方向：{output_orientation}")
+            self.logger.info(f"  输入方向：{bold_orientation}")
+
+            if output_orientation != bold_orientation:
+                self.logger.warning(f"  ⚠️ 输出方向与输入不一致！")
 
             self.logger.info(f"  BOLD 平均化完成：{output_path}")
 
             return {
                 "success": True,
                 "output_path": output_path,
-                "n_timepoints": n_timepoints
+                "n_timepoints": n_timepoints,
+                "orientation": output_orientation
             }
 
         finally:
@@ -800,7 +988,7 @@ class FunctionalProcessor:
             output_transform_prefix: str,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> Dict:
-        """BOLD 到 T1w 配准"""
+        """BOLD 到 T1w 配准（方向一致性修复版）"""
         self.logger.info(f"BOLD 到 T1w 配准：{bold_mean_path} → {t1w_path}")
 
         bold_img = None
@@ -808,12 +996,16 @@ class FunctionalProcessor:
         reg = None
 
         try:
-            # ← 新增：检查方向一致性
+            # ✅ 检查方向一致性
             bold_nii_check = nib.load(bold_mean_path)
             t1w_nii_check = nib.load(t1w_path)
 
-            bold_orientation = ''.join(nib.orientations.aff2axcodes(bold_nii_check.affine))
-            t1w_orientation = ''.join(nib.orientations.aff2axcodes(t1w_nii_check.affine))
+            bold_orientation = self._get_orientation_code(bold_nii_check)
+            t1w_orientation = self._get_orientation_code(t1w_nii_check)
+
+            # 保存 T1w affine 用于后续设置
+            t1w_affine = t1w_nii_check.affine.copy()
+            t1w_header = t1w_nii_check.header.copy()
 
             self.logger.info(f"  BOLD 方向：{bold_orientation}")
             self.logger.info(f"  T1w 方向：{t1w_orientation}")
@@ -822,7 +1014,7 @@ class FunctionalProcessor:
             self._close_nibabel_file(t1w_nii_check)
 
             if bold_orientation != t1w_orientation:
-                self.logger.warning(f"  ⚠️ BOLD 和 T1w 方向不一致！配准可能受影响")
+                self.logger.warning(f"  ⚠️ BOLD 和 T1w 方向不一致！建议预处理时统一方向")
 
             if progress_callback:
                 progress_callback(0, "加载图像...")
@@ -844,7 +1036,21 @@ class FunctionalProcessor:
             if progress_callback:
                 progress_callback(80, "保存结果...")
 
-            ants.image_write(reg['warpedmovout'], output_path)
+            # ✅ 修复：使用 nibabel 保存，设置正确的 qform/sform
+            warped_data = reg['warpedmovout'].numpy()
+            self._save_nifti_with_correct_header(
+                warped_data,
+                t1w_affine,
+                output_path,
+                t1w_header
+            )
+
+            self._cleanup_ants_image(reg.get('warpedmovout'))
+
+            # ✅ 验证输出方向
+            output_orientation = self._get_orientation_code(output_path)
+            self.logger.info(f"  输出方向：{output_orientation}")
+            self.logger.info(f"  T1w 方向：{t1w_orientation}")
 
             # 保存变换场
             transform_paths = []
@@ -895,7 +1101,8 @@ class FunctionalProcessor:
                 "success": True,
                 "output_path": output_path,
                 "transform_paths": transform_paths,
-                "metric_value": reg.get('metric_value')
+                "metric_value": reg.get('metric_value'),
+                "orientation": output_orientation
             }
 
         finally:
@@ -916,32 +1123,16 @@ class FunctionalProcessor:
             do_bold_mean: bool = True,
             do_bold_to_t1: bool = True,
             do_map_to_template: bool = True,
-            t1_to_template_transforms: Optional[List[str]] = None,  # ← 新增
+            t1_to_template_transforms: Optional[List[str]] = None,
             progress_callback: Optional[Callable[[int, str], None]] = None
     ) -> Dict:
-        """
-        完整的功能像处理流程
-
-        Args:
-            bold_path: BOLD 文件路径
-            t1w_path: T1w 文件路径
-            output_dir: 输出目录
-            template_path: 模板文件路径
-            processing_mode: 处理模式
-            target_resolution: 目标分辨率
-            do_motion_correction: 是否进行运动校正
-            do_bold_mean: 是否进行 BOLD 平均化
-            do_bold_to_t1: 是否进行 BOLD-T1 配准
-            do_map_to_template: 是否映射到模板空间
-            t1_to_template_transforms: T1->模板的变换文件列表（由外部结构像配准生成）
-            progress_callback: 进度回调
-        """
+        """完整的功能像处理流程（修复版：以模板方向为基准）"""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         if target_resolution is None:
             if processing_mode == "fast":
-                target_resolution = 0.5  # 动物数据默认 0.5mm
+                target_resolution = 0.5
             elif processing_mode == "standard":
                 target_resolution = 0.3
             elif processing_mode == "high":
@@ -951,6 +1142,19 @@ class FunctionalProcessor:
 
         self.logger.info(f"处理模式：{processing_mode} ({target_resolution}mm)")
 
+        # ✅ 修改点 1: 确定目标方向 (优先使用模板方向，而不是硬编码 LIP)
+        target_orientation = self.target_direction  # 默认 fallback
+        if template_path:
+            try:
+                temp_nii = nib.load(template_path)
+                target_orientation = self._get_orientation_code(temp_nii)
+                self._close_nibabel_file(temp_nii)
+                self.logger.info(f"检测到模板方向：{target_orientation}，将以此为标准统一所有图像")
+            except Exception as e:
+                self.logger.warning(f"无法读取模板方向，使用默认目标方向 {self.target_direction}: {e}")
+        else:
+            self.logger.info(f"无模板，使用默认目标方向：{self.target_direction}")
+
         results = {
             "success": True,
             "outputs": {},
@@ -958,28 +1162,78 @@ class FunctionalProcessor:
             "input_bold": bold_path,
             "input_t1w": t1w_path,
             "processing_mode": processing_mode,
-            "target_resolution": target_resolution
+            "target_resolution": target_resolution,
+            "direction_info": {"target_orientation": target_orientation}
         }
 
         temp_files = []
 
         try:
+            # ✅ 修改点 2: 统一 BOLD 和 T1 到 target_orientation (不再统一模板)
+            self.logger.info("=== 预处理：统一图像方向 ===")
+
+            # 统一 BOLD 方向
+            bold_standard_path = str(output_dir / f"bold_{target_orientation}.nii.gz")
+            # 注意：这里需要调用修复后的辅助函数，支持传入 target_orientation
+            bold_path, bold_reoriented, bold_orig_orient = self._check_and_reorient_to_target(
+                bold_path, bold_standard_path, target_orientation)
+            if bold_reoriented and bold_standard_path != bold_path:
+                temp_files.append(bold_standard_path)
+            results["direction_info"]["bold"] = {
+                "original": bold_orig_orient,
+                "after_preprocess": self._get_orientation_code(bold_path)
+            }
+
+            # 统一 T1w 方向
+            t1w_standard_path = str(output_dir / f"t1w_{target_orientation}.nii.gz")
+            t1w_path, t1w_reoriented, t1w_orig_orient = self._check_and_reorient_to_target(
+                t1w_path, t1w_standard_path, target_orientation)
+            if t1w_reoriented and t1w_standard_path != t1w_path:
+                temp_files.append(t1w_standard_path)
+            results["direction_info"]["t1w"] = {
+                "original": t1w_orig_orient,
+                "after_preprocess": self._get_orientation_code(t1w_path)
+            }
+
+            # ✅ 修改点 3: 删除模板重定向代码！
+            # 模板必须保持原始状态，否则外部变换场 (t1_to_template_transforms) 会失效
+            if template_path:
+                results["direction_info"]["template"] = {
+                    "original": target_orientation,
+                    "after_preprocess": target_orientation  # 模板不变
+                }
+                self.logger.info("模板保持原始方向，以确保变换场兼容")
+
+            # ✅ 验证方向一致性
+            self.logger.info("=== 验证方向一致性 ===")
+            bold_orient = self._get_orientation_code(bold_path)
+            t1w_orient = self._get_orientation_code(t1w_path)
+            results["direction_info"]["bold_t1w_consistent"] = (bold_orient == t1w_orient)
+
+            if template_path:
+                template_orient = self._get_orientation_code(template_path)
+                results["direction_info"]["bold_template_consistent"] = (bold_orient == template_orient)
+                self._verify_direction_consistency(bold_path, template_path, "BOLD", "模板")
+
+            self._verify_direction_consistency(bold_path, t1w_path, "BOLD", "T1w")
+
             # 步骤 1: 运动校正
             if do_motion_correction:
                 if progress_callback:
                     progress_callback(0, "步骤 1/4: 运动校正...")
 
                 mc_output = str(output_dir / "bold_motion_corrected.nii.gz")
-                self.motion_correction(
+                mc_result = self.motion_correction(
                     bold_path, mc_output,
-                    progress_callback=lambda v, t: progress_callback(int(v * 25 / 100), t) if progress_callback else None
+                    progress_callback=lambda v, t: progress_callback(int(v * 25 / 100),
+                                                                      t) if progress_callback else None
                 )
                 bold_for_mean = mc_output
                 results["outputs"]["motion_corrected"] = mc_output
                 results["steps_completed"].append("motion_correction")
+                results["direction_info"]["motion_corrected"] = mc_result.get("orientation")
             else:
                 bold_for_mean = bold_path
-
 
             # 步骤 2: BOLD 平均化
             if do_bold_mean:
@@ -987,12 +1241,14 @@ class FunctionalProcessor:
                     progress_callback(25, "步骤 2/4: BOLD 平均化...")
 
                 mean_output = str(output_dir / "bold_mean.nii.gz")
-                self.bold_mean(
+                mean_result = self.bold_mean(
                     bold_for_mean, mean_output,
-                    progress_callback=lambda v, t: progress_callback(int(25 + v * 25 / 100), t) if progress_callback else None
+                    progress_callback=lambda v, t: progress_callback(int(25 + v * 25 / 100),
+                                                                      t) if progress_callback else None
                 )
                 results["outputs"]["bold_mean"] = mean_output
                 results["steps_completed"].append("bold_mean")
+                results["direction_info"]["bold_mean"] = mean_result.get("orientation")
 
             # 步骤 3: BOLD 到 T1w 配准
             if do_bold_to_t1:
@@ -1002,13 +1258,15 @@ class FunctionalProcessor:
                 reg_output = str(output_dir / "bold_mean_to_t1w.nii.gz")
                 transform_prefix = str(output_dir / "bold_to_t1w")
 
-                self.bold_to_t1_registration(
+                reg_result = self.bold_to_t1_registration(
                     mean_output, t1w_path, reg_output, transform_prefix,
-                    progress_callback=lambda v, t: progress_callback(int(50 + v * 25 / 100), t) if progress_callback else None
+                    progress_callback=lambda v, t: progress_callback(int(50 + v * 25 / 100),
+                                                                      t) if progress_callback else None
                 )
                 results["outputs"]["bold_to_t1w"] = reg_output
                 results["outputs"]["bold_to_t1w_transform"] = transform_prefix
                 results["steps_completed"].append("bold_to_t1_registration")
+                results["direction_info"]["bold_to_t1w"] = reg_result.get("orientation")
 
                 time.sleep(1.0)
 
@@ -1019,35 +1277,31 @@ class FunctionalProcessor:
 
                 template_output = str(output_dir / "bold_in_template_space.nii.gz")
 
-                # t1_to_template_transforms = self.params.get('t1_to_template_transforms', None)
-
-                # self.apply_transform_to_bold(
-                #     mc_output,
-                #     results["outputs"]["bold_to_t1w_transform"],
-                #     template_path,
-                #     template_output,
-                #     target_resolution=target_resolution,
-                #     secondary_transforms=t1_to_template_transforms,  # ← 传递变换链
-                #     progress_callback=lambda v, t: progress_callback(int(75 + v * 25 / 100),
-                #                                                      t) if progress_callback else None
-                # )
-                self.apply_transform_to_bold(
+                # 注意：这里传入的 template_path 是原始模板路径，未被重定向
+                template_result = self.apply_transform_to_bold(
                     mc_output,
                     results["outputs"]["bold_to_t1w_transform"],
-                    template_path,
+                    template_path,  # 使用原始模板路径
                     template_output,
                     target_resolution=target_resolution,
-                    secondary_transforms=t1_to_template_transforms,  # ← 新增
+                    secondary_transforms=t1_to_template_transforms,
                     progress_callback=lambda v, t: progress_callback(int(75 + v * 25 / 100),
-                                                                     t) if progress_callback else None
+                                                                      t) if progress_callback else None
                 )
                 results["outputs"]["bold_in_template"] = template_output
                 results["steps_completed"].append("map_to_template")
+                results["direction_info"]["bold_in_template"] = template_result.get("output_orientation")
 
             if progress_callback:
                 progress_callback(100, "功能像处理完成")
 
             self.logger.info(f"功能像处理完成：{results['steps_completed']}")
+
+            # ✅ 最终方向验证
+            self.logger.info("=== 最终方向验证 ===")
+            for step, orient in results["direction_info"].items():
+                if isinstance(orient, str):
+                    self.logger.info(f"  {step}: {orient}")
 
         except Exception as e:
             results["success"] = False
@@ -1069,180 +1323,3 @@ class FunctionalProcessor:
             gc.collect()
 
         return results
-
-    def _reorient_to_LIP(self, nii_path: str, output_path: str) -> str:
-        """
-        强制将图像方向统一为 LIP
-        通过修改 Affine 矩阵实现（不重采样数据）
-        """
-        self.logger.info(f"统一方向到 LIP：{nii_path}")
-
-        nii = nib.load(nii_path)
-        data = nii.get_fdata()
-        original_affine = nii.affine.copy()
-
-        current_orientation = ''.join(nib.orientations.aff2axcodes(original_affine))
-        self.logger.info(f"  当前方向：{current_orientation}")
-
-        if current_orientation == "LIP":
-            self.logger.info(f"  已是 LIP 方向，跳过")
-            shutil.copy(nii_path, output_path)
-            return output_path
-
-        zooms = nii.header.get_zooms()[:3]
-        self.logger.info(f"  体素大小：{zooms}")
-
-        from nibabel import orientations
-
-        current_ornt = orientations.axcodes2ornt(current_orientation)
-        target_ornt = orientations.axcodes2ornt("LIP")
-
-        self.logger.info(f"  当前方向编码：{current_ornt}")
-        self.logger.info(f"  目标方向编码：{target_ornt}")
-
-        transform = orientations.ornt_transform(current_ornt, target_ornt)
-        self.logger.info(f"  变换矩阵：\n{transform}")
-
-        reoriented_data = orientations.apply_orientation(data, transform)
-        new_affine = orientations.inv_ornt_aff(transform, data.shape) @ original_affine
-
-        self.logger.info(f"  新 Affine:\n{new_affine}")
-
-        new_orientation = ''.join(nib.orientations.aff2axcodes(new_affine))
-        self.logger.info(f"  新方向：{new_orientation}")
-
-        new_nii = nib.Nifti1Image(
-            reoriented_data.astype(np.float32),
-            new_affine,
-            header=nii.header
-        )
-        new_nii.header.set_data_dtype(np.float32)
-
-        nib.save(new_nii, output_path)
-
-        verify_nii = nib.load(output_path)
-        verify_orientation = ''.join(nib.orientations.aff2axcodes(verify_nii.affine))
-        self.logger.info(f"  验证方向：{verify_orientation}")
-        self._close_nibabel_file(verify_nii)
-
-        if verify_orientation != "LIP":
-            self.logger.warning(f"  ⚠️ 方向仍为 {verify_orientation}，非 LIP")
-
-        self.logger.info(f"  ✅ 方向统一完成")
-        return output_path
-
-    def _downsample_template(
-            self,
-            template_path: str,
-            target_resolution: float,
-            output_path: str,
-            progress_callback: Optional[Callable[[int, str], None]] = None
-    ) -> str:
-        """
-        对模板进行降采样，降低分辨率
-        """
-        from scipy.ndimage import zoom
-
-        self.logger.info(f"=== 模板降采样 ===")
-        self.logger.info(f"输入：{template_path}")
-        self.logger.info(f"输出：{output_path}")
-        self.logger.info(f"目标分辨率：{target_resolution}mm")
-
-        try:
-            if progress_callback:
-                progress_callback(0, "读取模板...")
-
-            nii = nib.load(template_path)
-            data = np.asanyarray(nii.dataobj)
-            original_affine = nii.affine.copy()
-            original_zooms = nii.header.get_zooms()[:3]
-
-            self.logger.info(f"=== 原始模板信息 ===")
-            self.logger.info(f"  形状：{data.shape}")
-            self.logger.info(f"  分辨率：{original_zooms}")
-            self.logger.info(f"  方向：{''.join(nib.orientations.aff2axcodes(original_affine))}")
-
-            target_res = float(target_resolution)
-            scale_factors = tuple(float(z) / target_res for z in original_zooms)
-
-            self.logger.info(f"=== 降采样计算 ===")
-            self.logger.info(f"  目标分辨率：{target_res}mm")
-            self.logger.info(f"  缩放因子：{scale_factors}")
-
-            expected_shape = tuple(int(s * f) for s, f in zip(data.shape[:3], scale_factors))
-            self.logger.info(f"  预期输出形状：{expected_shape}")
-
-            estimated_size_gb = (np.prod(expected_shape) * 4) / (1024 ** 3)
-            self.logger.info(f"  预估文件大小：{estimated_size_gb:.2f} GB")
-
-            if progress_callback:
-                progress_callback(20, "执行降采样...")
-
-            resampled_data = zoom(data, scale_factors, order=1)
-
-            self.logger.info(f"=== 降采样结果 ===")
-            self.logger.info(f"  实际输出形状：{resampled_data.shape}")
-
-            translation = original_affine[:3, 3].copy()
-            rotation = original_affine[:3, :3].copy()
-            for i in range(3):
-                norm = np.linalg.norm(rotation[:, i])
-                if norm > 1e-10:
-                    rotation[:, i] /= norm
-
-            U, S, Vt = np.linalg.svd(rotation)
-            rotation = np.dot(U, Vt)
-
-            new_zoom_matrix = np.diag([target_res, target_res, target_res])
-            new_affine = np.eye(4)
-            new_affine[:3, :3] = np.dot(rotation, new_zoom_matrix)
-            new_affine[:3, 3] = translation
-
-            self.logger.info(f"  新 Affine:\n{new_affine}")
-
-            new_direction = new_affine[:3, :3].copy()
-            for i in range(3):
-                norm = np.linalg.norm(new_direction[:, i])
-                if norm > 1e-10:
-                    new_direction[:, i] /= norm
-            ortho_check = np.dot(new_direction.T, new_direction)
-
-            if not np.allclose(ortho_check, np.eye(3), atol=1e-3):
-                self.logger.error(f"  ❌ 正交性验证失败！")
-                raise ValueError("方向矩阵不是正交的")
-
-            self.logger.info(f"  ✅ 正交性验证通过")
-
-            if progress_callback:
-                progress_callback(80, "保存降采样模板...")
-
-            new_header = nib.Nifti1Header()
-            new_header.set_data_dtype(np.float32)
-
-            new_nii = nib.Nifti1Image(
-                resampled_data.astype(np.float32),
-                new_affine,
-                header=new_header
-            )
-
-            nib.save(new_nii, output_path)
-
-            self.logger.info(f"=== 输出验证 ===")
-            verify_shape = new_nii.shape
-            verify_zooms = tuple(float(new_header['pixdim'][i]) for i in range(1, 4))
-            verify_dtype = new_nii.get_data_dtype()
-
-            self.logger.info(f"  形状：{verify_shape}")
-            self.logger.info(f"  分辨率：{verify_zooms}")
-            self.logger.info(f"  方向：{''.join(nib.orientations.aff2axcodes(new_affine))}")
-            self.logger.info(f"  数据类型：{verify_dtype}")
-
-            if progress_callback:
-                progress_callback(100, "模板降采样完成")
-
-            self.logger.info(f"=== 模板降采样完成 ===")
-            return output_path
-
-        except Exception as e:
-            self.logger.error(f"❌ 降采样失败：{e}", exc_info=True)
-            raise

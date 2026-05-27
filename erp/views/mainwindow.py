@@ -53,6 +53,11 @@ class MainWindow(QMainWindow):
         self.content_stack = QStackedWidget()
         main_layout.addWidget(self.content_stack)
 
+        # 设置右侧内容区的拉伸因子,使其占据主要空间
+        main_layout.setStretch(0, 0)  # 导航栏固定宽度
+        main_layout.setStretch(1, 0)  # 分隔线固定宽度
+        main_layout.setStretch(2, 1)  # 内容区可扩展
+
         # 创建功能面板
         self._create_panels()
 
@@ -60,6 +65,7 @@ class MainWindow(QMainWindow):
         """创建导航面板"""
         widget = QWidget()
         widget.setMaximumWidth(200)
+        widget.setMinimumWidth(180)
         widget.setStyleSheet("""
             QWidget {
                 background-color: #252526;
@@ -126,7 +132,7 @@ class MainWindow(QMainWindow):
 
     def _create_panels(self):
         """创建功能面板"""
-        # 先断开旧连接（如果存在）
+        # 先断开旧连接(如果存在)
         if hasattr(self, 'file_panel'):
             try:
                 self.file_panel.file_selected.disconnect(self.structural_panel.set_file)
@@ -218,7 +224,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QMessageBox
 
         reply = QMessageBox.question(
-            self, "确认", "确定要重置所有配置吗？",
+            self, "确认", "确定要重置所有配置吗?",
             QMessageBox.Yes | QMessageBox.No
         )
 
@@ -235,6 +241,6 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, "关于",
             f"<h2>Easy-R-Images-Processer</h2>"
-            f"<p>版本：{__version__}</p>"
+            f"<p>版本:{__version__}</p>"
             f"<p>小鼠/兔子脑 MRI 序列管理与后处理工具</p>"
         )
