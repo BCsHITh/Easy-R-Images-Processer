@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout, QListWidget, QListWidgetItem
 )
 from PySide6.QtGui import QAction
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QSettings
 
 from erp.views.panels.dicom_convert import DicomConvertPanel
 from erp.views.panels.file_manager import FileManagerPanel
@@ -183,9 +183,23 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        # BIDS 组织导出
+        bids_export_action = QAction("📦 导出为 BIDS 结构...", self)
+        bids_export_action.triggered.connect(self._export_bids)
+        file_menu.addAction(bids_export_action)
+
+        file_menu.addSeparator()
+
         exit_action = QAction("退出", self)
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
+
+        # 显示菜单
+        display_menu = menubar.addMenu("显示 (&V)")
+
+        appearance_action = QAction("🎨 窗口外观...", self)
+        appearance_action.triggered.connect(self._show_appearance_settings)
+        display_menu.addAction(appearance_action)
 
         # 工具菜单
         tool_menu = menubar.addMenu("工具 (&T)")
@@ -232,6 +246,220 @@ class MainWindow(QMainWindow):
             self.config.settings = self.config.get_default_config()
             self.config.save()
             QMessageBox.information(self, "成功", "配置已重置")
+
+    def _export_bids(self):
+        """导出 BIDS 结构"""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel
+        from PySide6.QtWidgets import QPushButton, QLineEdit, QFileDialog, QProgressBar
+        from PySide6.QtCore import Qt
+        from erp.utils.bids_organizer import BIDSOrganizer
+        from erp.utils.file_registry import FileRegistry
+
+        # 创建对话框
+        dialog = QDialog(self)
+        dialog.setWindowTitle("导出为 BIDS 结构")
+        dialog.setMinimumSize(500, 300)
+
+        layout = QVBoxLayout(dialog)
+
+        # 说明
+        info_label = QLabel(
+            "将文件管理器中的文件按 BIDS 结构组织并导出到指定目录\n"
+            "（仅复制文件，不删除原文件）"
+        )
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color: #888; padding: 10px;")
+        layout.addWidget(info_label)
+
+        # 输出目录选择
+        dir_layout = QHBoxLayout()
+        dir_layout.addWidget(QLabel("输出目录:"))
+        output_edit = QLineEdit()
+        output_edit.setPlaceholderText("选择输出目录...")
+        dir_layout.addWidget(output_edit)
+        dir_btn = QPushButton("浏览")
+        dir_btn.clicked.connect(lambda: self._select_bids_output_dir(output_edit))
+        dir_layout.addWidget(dir_btn)
+        layout.addLayout(dir_layout)
+
+        # 进度条
+        progress_bar = QProgressBar()
+        progress_bar.setValue(0)
+        layout.addWidget(progress_bar)
+
+        progress_label = QLabel("就绪")
+        progress_label.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(progress_label)
+
+        # 按钮
+        btn_layout = QHBoxLayout()
+        export_btn = QPushButton("开始导出")
+        export_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4a9eff;
+                color: white;
+                padding: 8px 16px;
+                border-radius: 3px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #3a8eef;
+            }
+        """)
+        btn_layout.addWidget(export_btn)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(dialog.reject)
+        btn_layout.addWidget(cancel_btn)
+        btn_layout.addStretch()
+        layout.addLayout(btn_layout)
+
+        def on_progress(current, total, text):
+            progress_bar.setValue(int(current / total * 100))
+            progress_label.setText(f"{text} ({current}/{total})")
+
+        def on_export():
+            output_dir = output_edit.text().strip()
+            if not output_dir:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(dialog, "警告", "请选择输出目录")
+                return
+
+            export_btn.setEnabled(False)
+            dir_btn.setEnabled(False)
+
+            try:
+                registry = FileRegistry()
+                result = BIDSOrganizer.export_to_bids(
+                    registry,
+                    output_dir,
+                    progress_callback=on_progress
+                )
+
+                progress_label.setText(f"✅ 完成！共导出 {len(result)} 个文件")
+                progress_bar.setValue(100)
+
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.information(
+                    dialog,
+                    "导出完成",
+                    f"成功导出 {len(result)} 个文件到 BIDS 结构\n\n{output_dir}"
+                )
+            except Exception as e:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.critical(dialog, "错误", f"导出失败:\n{str(e)}")
+            finally:
+                export_btn.setEnabled(True)
+                dir_btn.setEnabled(True)
+
+        export_btn.clicked.connect(on_export)
+
+        dialog.exec_()
+
+    def _select_bids_output_dir(self, line_edit):
+        """选择 BIDS 输出目录"""
+        from PySide6.QtWidgets import QFileDialog
+        dir_path = QFileDialog.getExistingDirectory(self, "选择 BIDS 输出目录")
+        if dir_path:
+            line_edit.setText(dir_path)
+
+    def _show_appearance_settings(self):
+        """显示外观设置对话框"""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QRadioButton
+        from PySide6.QtWidgets import QButtonGroup, QPushButton, QMessageBox
+        from PySide6.QtCore import QSettings
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("窗口外观设置")
+        dialog.setMinimumWidth(400)
+
+        layout = QVBoxLayout(dialog)
+
+        # 标题
+        title_label = QLabel("选择窗口外观风格：")
+        title_label.setStyleSheet("font-size: 14px; font-weight: bold; padding: 10px;")
+        layout.addWidget(title_label)
+
+        # 主题选择
+        theme_group = QButtonGroup(dialog)
+
+        # 获取当前主题
+        settings = QSettings("EasyR", "Appearance")
+        current_theme = settings.value("theme", "dark", type=str)
+
+        themes = [
+            ("dark", " 深色主题", "深色背景，适合长时间工作"),
+            ("light", "️ 浅色主题", "浅色背景，清晰明亮"),
+            ("system", "💻 跟随系统", "根据系统设置自动切换"),
+        ]
+
+        for value, label, desc in themes:
+            h_layout = QHBoxLayout()
+            radio = QRadioButton(label)
+            radio.setChecked(value == current_theme)
+            h_layout.addWidget(radio)
+            h_layout.addStretch()
+            layout.addLayout(h_layout)
+            theme_group.addButton(radio, len(themes))
+
+            desc_label = QLabel(f"   {desc}")
+            desc_label.setStyleSheet("color: #888; font-size: 11px;")
+            layout.addWidget(desc_label)
+
+            # 保存映射
+            radio.setProperty("theme_value", value)
+
+        layout.addSpacing(15)
+
+        # 提示
+        hint_label = QLabel("💡 提示：更改主题后需要重启应用才能生效")
+        hint_label.setStyleSheet(
+            "color: #ffa500; font-size: 11px; padding: 10px; background-color: rgba(255, 165, 0, 0.1); border-radius: 3px;")
+        layout.addWidget(hint_label)
+
+        layout.addSpacing(10)
+
+        # 按钮
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(dialog.reject)
+        btn_layout.addWidget(cancel_btn)
+        ok_btn = QPushButton("确定")
+        ok_btn.setDefault(True)
+        ok_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4a9eff;
+                color: white;
+                padding: 6px 16px;
+                border-radius: 3px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #3a8eef;
+            }
+        """)
+
+        def on_ok():
+            selected_theme = None
+            for btn in theme_group.buttons():
+                if btn.isChecked():
+                    selected_theme = btn.property("theme_value")
+                    break
+
+            if selected_theme:
+                settings.setValue("theme", selected_theme)
+                QMessageBox.information(
+                    dialog,
+                    "设置已保存",
+                    "外观设置已保存，重启应用后生效。"
+                )
+                dialog.accept()
+
+        ok_btn.clicked.connect(on_ok)
+        btn_layout.addWidget(ok_btn)
+        layout.addLayout(btn_layout)
+
+        dialog.exec_()
 
     def _show_about(self):
         """显示关于"""

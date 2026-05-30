@@ -27,6 +27,8 @@ class BasePanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
+        # 确保整体布局顶部对齐
+        layout.setAlignment(Qt.AlignTop)
 
         # 标题
         from PySide6.QtWidgets import QLabel
@@ -46,11 +48,15 @@ class BasePanel(QWidget):
             self.preview_panel = self._create_preview_panel()
             splitter.addWidget(self.preview_panel)
 
-            # 设置拉伸因子,使左右两侧能合理分配空间
+            # 设置初始宽度比例 - 左侧工具栏占40%,右侧预览占60%
+            splitter.setSizes([450, 680])
+            # 设置拉伸因子,使两侧按比例扩展
             splitter.setStretchFactor(0, 1)
-            splitter.setStretchFactor(1, 3)
+            splitter.setStretchFactor(1, 1)
 
             layout.addWidget(splitter)
+            # 让分割器占据主要空间
+            layout.setStretch(1, 1)
         else:
             # 无预览模式:工具面板占满
             self.tool_panel = self._create_tool_panel()
@@ -58,6 +64,7 @@ class BasePanel(QWidget):
 
         # 底部:日志
         self.log_viewer = LogViewer()
+        self.log_viewer.setMaximumHeight(150)
         layout.addWidget(self.log_viewer)
 
         # 连接信号
@@ -73,6 +80,8 @@ class BasePanel(QWidget):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        # 确保内容顶部对齐
+        layout.setAlignment(Qt.AlignTop)
 
         self.image_viewer = ImageViewer()
         layout.addWidget(self.image_viewer)

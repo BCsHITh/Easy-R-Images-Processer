@@ -62,12 +62,17 @@ class StructuralPanel(BasePanel):
                 background-color: transparent;
                 border: none;
             }
+            QScrollArea > QWidget > QWidget {
+                background-color: transparent;
+            }
         """)
 
         scroll_content = QWidget()
         layout = QVBoxLayout(scroll_content)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(8)
+        # 确保内容顶部对齐
+        layout.setAlignment(Qt.AlignTop)
 
         # ========== 1. 实验对象筛选 ==========
         subject_group = QGroupBox("🧪 实验对象筛选 ")
@@ -170,7 +175,7 @@ class StructuralPanel(BasePanel):
         self.syn_check = QCheckBox("④ SyN 配准到模板")
         self.syn_check.setChecked(False)
         process_layout.addWidget(self.syn_check)
-        self.t2_to_t1_check = QCheckBox("⑤ T2 配准到 T1")
+        self.t2_to_t1_check = QCheckBox(" T2 配准到 T1")
         self.t2_to_t1_check.setChecked(False)
         process_layout.addWidget(self.t2_to_t1_check)
         template_widget = QWidget()
@@ -202,7 +207,7 @@ class StructuralPanel(BasePanel):
         layout.addWidget(progress_group)
 
         # ========== 7. 输出文件列表 ==========
-        output_file_group = QGroupBox("📄 输出文件列表 (点击预览)")
+        output_file_group = QGroupBox(" 输出文件列表 (点击预览)")
         output_file_layout = QVBoxLayout()
         self.output_file_list = QListWidget()
         self.output_file_list.setMinimumHeight(100)
@@ -231,6 +236,7 @@ class StructuralPanel(BasePanel):
             }
         """)
         layout.addWidget(self.run_btn)
+        # 底部添加弹性空间，使内容保持在顶部
         layout.addStretch()
         scroll_area.setWidget(scroll_content)
         return scroll_area

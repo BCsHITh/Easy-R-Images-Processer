@@ -32,6 +32,8 @@ class ImageViewer(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
+        # 确保内容顶部对齐
+        layout.setAlignment(Qt.AlignTop)
 
         # 标题 (显示完整路径)
         self.title_label = QLabel("未加载图像")
@@ -81,8 +83,6 @@ class ImageViewer(QWidget):
         widget = QWidget()
         widget.setStyleSheet("background-color: #000; border: 1px solid #3e3e3e;")
         widget.setMinimumSize(150, 150)
-        # 允许viewport随窗口扩展
-        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -94,8 +94,6 @@ class ImageViewer(QWidget):
         image_label.setStyleSheet("background-color: #000;")
         image_label.setMouseTracking(True)
         image_label.installEventFilter(self)
-        # 允许标签随窗口缩放
-        image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         # 坐标信息标签
         coord_label = QLabel("X: 0.00  Y: 0.00  Z: 0.00")
@@ -118,7 +116,6 @@ class ImageViewer(QWidget):
         """创建 3D 视图窗口(预留接口)"""
         widget = QWidget()
         widget.setStyleSheet("background-color: #0a0a0a; border: 1px solid #3e3e3e;")
-        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         widget.setMinimumSize(150, 150)
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -128,7 +125,6 @@ class ImageViewer(QWidget):
         placeholder = QLabel("3D 重建\n(暂未实现)")
         placeholder.setAlignment(Qt.AlignCenter)
         placeholder.setStyleSheet("color: #444; font-size: 14px; background-color: #0a0a0a;")
-        placeholder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout.addWidget(placeholder)
 
         # 坐标信息

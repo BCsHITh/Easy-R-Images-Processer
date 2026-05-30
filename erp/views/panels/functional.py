@@ -77,11 +77,16 @@ class FunctionalPanel(BasePanel):
                 background-color: transparent;
                 border: none;
             }
+            QScrollArea > QWidget > QWidget {
+                background-color: transparent;
+            }
         """)
         scroll_content = QWidget()
         layout = QVBoxLayout(scroll_content)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(8)
+        # 确保内容顶部对齐
+        layout.setAlignment(Qt.AlignTop)
 
         # ========== 1. BOLD 文件选择 ==========
         bold_group = QGroupBox("📁 BOLD 序列文件（4D）")
@@ -151,12 +156,12 @@ class FunctionalPanel(BasePanel):
         layout.addWidget(output_group)
 
         # ========== 5. 处理模式/分辨率选择 ==========
-        mode_group = QGroupBox("⚙️ 处理模式")
+        mode_group = QGroupBox("️ 处理模式")
         mode_layout = QHBoxLayout()
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("🚀 快速模式 (0.5mm)", "fast")
         self.mode_combo.addItem("⚖️ 标准模式 (0.3mm)", "standard")
-        self.mode_combo.addItem("🔬 高质量 (0.2mm)", "high")
+        self.mode_combo.addItem(" 高质量 (0.2mm)", "high")
         self.mode_combo.addItem("📐 自定义  ", "custom")
         self.mode_combo.setCurrentIndex(0)
         self.mode_combo.setToolTip("快速模式：内存占用低，速度快\n标准模式：平衡质量和速度\n高质量：最高分辨率，内存需求高")
@@ -189,7 +194,7 @@ class FunctionalPanel(BasePanel):
         self.motion_check = QCheckBox("① 运动校正（所有时间点配准）")
         self.motion_check.setChecked(True)
         process_layout.addWidget(self.motion_check)
-        self.mean_check = QCheckBox("② BOLD 平均化（生成 mean BOLD）")
+        self.mean_check = QCheckBox(" BOLD 平均化（生成 mean BOLD）")
         self.mean_check.setChecked(True)
         process_layout.addWidget(self.mean_check)
         self.reg_check = QCheckBox("③ BOLD 到 T1w 配准（仿射）")
@@ -215,7 +220,7 @@ class FunctionalPanel(BasePanel):
         layout.addWidget(progress_group)
 
         # ========== 8. 输出文件列表 ==========
-        output_file_group = QGroupBox("📄 输出文件列表 (点击预览)")
+        output_file_group = QGroupBox(" 输出文件列表 (点击预览)")
         output_file_layout = QVBoxLayout()
         self.output_file_list = QListWidget()
         self.output_file_list.setMinimumHeight(100)
@@ -244,6 +249,7 @@ class FunctionalPanel(BasePanel):
             }
         """)
         layout.addWidget(self.run_btn)
+        # 底部添加弹性空间，使内容保持在顶部
         layout.addStretch()
         scroll_area.setWidget(scroll_content)
         return scroll_area

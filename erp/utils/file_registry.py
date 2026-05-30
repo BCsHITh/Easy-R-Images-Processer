@@ -212,6 +212,22 @@ class FileRegistry:
         """获取所有文件"""
         return list(self.files.values())
 
+    def clear_all(self):
+        """清除所有注册文件（不删除原文件）"""
+        count = len(self.files)
+        self.files = {}
+        self._save()
+        return count
+
+    def remove_file(self, file_path: str) -> bool:
+        """移除单个文件记录"""
+        path_str = str(Path(file_path).absolute())
+        if path_str in self.files:
+            del self.files[path_str]
+            self._save()
+            return True
+        return False
+
     def _save(self):
         """保存到文件"""
         try:
