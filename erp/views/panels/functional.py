@@ -217,11 +217,16 @@ class FunctionalPanel(BasePanel):
     # ==========================================
     # 事件与交互逻辑
     # ==========================================
-    def _select_file(self, line_edit, file_type, filter_str):
+    def _select_file(self, line_edit, file_type, filter_str="NIfTI Files (*.nii *.nii.gz)"):
         file_path, _ = QFileDialog.getOpenFileName(self, f"选择{file_type}文件", "", filter_str)
         if file_path:
             line_edit.setText(file_path)
             self.log(f"已选择 {file_type}: {Path(file_path).name}")
+            # ✅ 如果是 BOLD 文件，自动读取 TR
+            if file_type == "BOLD":
+                self._auto_detect_tr(file_path)
+
+
 
     def _select_output_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "选择输出目录")
@@ -249,6 +254,7 @@ class FunctionalPanel(BasePanel):
         """从文件管理器或上游面板接收文件路径"""
         if file_type == "BOLD":
             self.bold_edit.setText(file_path)
+            self._auto_detect_tr(file_path)  # ✅ 自动读取
         elif file_type == "T1w":
             self.t1w_edit.setText(file_path)
         elif file_type in ["Mask", "mask"]:
@@ -366,6 +372,25 @@ class FunctionalPanel(BasePanel):
                     count += 1
         if count > 0:
             self.log(f"📂 发现 {count} 个输出文件")
+
+    def _auto_detect_tr(self, bold_path):
+        """自动检测 BOLD 文件的 TR 并更新 UI"""
+        try:
+            import nibabel as nib
+            import gc
+            nii = nib.load(bold_path)
+            zooms = nii.header.get_zooms()
+            if len(zooms) >= 4 and zooms[3] > 0:
+                tr = float(zooms[3])
+                if tr > 10.0:
+                    tr /= 1000.0  # 毫秒转秒
+                self.tr_spin.setValue(tr)
+                self.log(f"🔍 自动检测到该序列 TR: {tr:.3f} s")
+            if hasattr(nii, '_dataobj') and nii._dataobj is not None:
+                del nii._dataobj
+            gc.collect()
+        except Exception as e:
+            self.log(f"⚠️ 自动检测 TR 失败: {e}")
 
     def _on_error(self, error_msg):
         self.run_btn.setEnabled(True)
