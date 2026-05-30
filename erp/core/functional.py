@@ -174,48 +174,84 @@ class RabbitFunctionalProcessor:
         return output_path
 
     def apply_mask_stream(self, bold_path: str, mask_path: str, output_path: str) -> str:
-        """步骤 2: 掩膜配对 (流式相乘，自动处理空间维度不匹配)"""
+        """步骤 2: 掩膜配对 (流式相乘，自动修复物理空间错位 & 兼容未二值化掩膜)"""
         self.logger.info(f"[2/8] 应用脑掩膜 (流式): {mask_path}")
 
         bold_nii = nib.load(bold_path)
-        # ✅ 提前缓存所有元数据，防止 _dataobj 被清理后无法访问
+        # ✅ 提前缓存所有元数据
         bold_shape = bold_nii.shape
         bold_affine = bold_nii.affine.copy()
         bold_header = bold_nii.header.copy()
         spatial_shape = bold_shape[:3]
 
-        # 1. 安全读取 Mask (3D，体积较小，可直接用 ANTs 读取)
         mask_img_ants = ants.image_read(mask_path)
         mask_shape = mask_img_ants.shape
 
-        # 2. 检查是否需要重采样
         if spatial_shape != mask_shape:
             self.logger.warning(f"  ⚠️ 检测到 Mask 与 BOLD 空间维度不一致！(BOLD: {spatial_shape}, Mask: {mask_shape})")
-            self.logger.info("  正在将 Mask 重采样至 BOLD 空间 (最近邻插值)...")
+            self.logger.info("  正在将 Mask 重采样至 BOLD 空间...")
 
-            first_frame_data = np.asarray(bold_nii.dataobj[:, :, :, 0]).astype(np.float32)
-            origin_3d = list(bold_header.get_best_affine()[:3, 3])
-            spacing_3d = list(bold_header.get_zooms()[:3])
-            direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+            # 1. 构建 BOLD 的 3D 参考图像 (通过临时文件让 ANTs 正确解析 RAS/LPS)
+            temp_ref_path = output_path.replace('.nii.gz', '_temp_ref.nii.gz')
+            if temp_ref_path == output_path:
+                temp_ref_path += '.temp.nii.gz'
 
-            bold_ref_ants = ants.from_numpy(
-                first_frame_data, origin=origin_3d, spacing=spacing_3d, direction=direction_3d
-            )
-            del first_frame_data
+            dummy_data = np.ones(spatial_shape, dtype=np.float32)
+            temp_ref_nii = nib.Nifti1Image(dummy_data, bold_affine, header=bold_header)
+            nib.save(temp_ref_nii, temp_ref_path)
+            del dummy_data, temp_ref_nii
 
-            resampled_mask_img = ants.resample_image_to_target(
-                mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
-            )
-            mask_data = resampled_mask_img.numpy().astype(bool)
+            bold_ref_ants = ants.image_read(temp_ref_path)
 
-            self._cleanup_ants_image(resampled_mask_img)
+            # ✅ 核心修复：对齐物理中心，解决 FOV 不重叠导致的采样全 0 问题
+            bold_center = np.array(bold_ref_ants.origin) + np.array(bold_ref_ants.spacing) * np.array(spatial_shape) / 2
+            mask_center = np.array(mask_img_ants.origin) + np.array(mask_img_ants.spacing) * np.array(mask_shape) / 2
+            center_shift = mask_center - bold_center
+
+            if np.linalg.norm(center_shift) > 1.0:
+                self.logger.info(f"  📐 检测到物理中心偏移: {center_shift.round(2)} mm，正在自动对齐...")
+                new_origin = tuple(np.array(bold_ref_ants.origin) + center_shift)
+                ants.set_origin(bold_ref_ants, new_origin)
+
+            # 2. 执行重采样
+            try:
+                resampled_mask_img = ants.resample_image_to_target(
+                    mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
+                )
+                mask_np = resampled_mask_img.numpy()
+                self._cleanup_ants_image(resampled_mask_img)
+            except Exception as e:
+                self.logger.warning(f"  ⚠️ ANTs 重采样失败 ({e})，切换至体素网格缩放模式")
+                from scipy.ndimage import zoom
+                mask_np_raw = mask_img_ants.numpy()
+                zoom_factors = [spatial_shape[i] / mask_shape[i] for i in range(3)]
+                mask_np = zoom(mask_np_raw, zoom_factors, order=0)  # order=0 保证最近邻
+
             self._cleanup_ants_image(bold_ref_ants)
+            if os.path.exists(temp_ref_path):
+                try:
+                    os.remove(temp_ref_path)
+                except:
+                    pass
+
+            # ✅ 兼容未二值化掩膜 (概率图/标签图)，阈值 > 0 即视为脑组织
+            mask_data = mask_np > 0
         else:
-            mask_data = mask_img_ants.numpy().astype(bool)
+            mask_data = mask_img_ants.numpy() > 0
 
         self._cleanup_ants_image(mask_img_ants)
 
-        # 3. 流式应用 Mask 到 4D BOLD
+        # 3. 诊断日志
+        mask_voxel_count = np.sum(mask_data)
+        total_voxels = mask_data.size
+        mask_ratio = mask_voxel_count / total_voxels
+        self.logger.info(f"  📊 Mask 脑组织覆盖率: {mask_ratio * 100:.2f}% (体素数: {mask_voxel_count}/{total_voxels})")
+
+        if mask_voxel_count == 0:
+            self.logger.error("  ❌ 严重错误: 重采样后的 Mask 仍全为 0！数据源可能存在根本性空间错位。")
+            raise ValueError("Mask 重采样后全为 0，空间严重错位")
+
+        # 4. 流式应用 Mask 到 4D BOLD
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
         mm, temp_raw = self._create_memmap(output_path, bold_shape)
         dataobj = bold_nii.dataobj
@@ -236,47 +272,92 @@ class RabbitFunctionalProcessor:
         finally:
             del mm
             gc.collect()
-            self._close_nibabel_file(bold_nii)  # <--- 这里清理了 _dataobj
+            self._close_nibabel_file(bold_nii)
 
-        # ✅ 使用提前缓存的 bold_shape, bold_affine, bold_header
         self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
         self.logger.info("  ✅ 掩膜应用完成")
         return output_path
 
-    def motion_correction_stream(self, bold_path: str, output_path: str, ref_idx: int = 0) -> str:
-        """步骤 3: 头动矫正 (流式逐帧配准，避免 ANTs 4D 内存爆炸)"""
-        self.logger.info(f"[3/8] 头动矫正 (流式): 参考帧 {ref_idx}")
+    def motion_correction_stream(self, bold_path: str, output_path: str, ref_idx: int = -1) -> str:
+        """步骤 3: 头动矫正 (流式逐帧配准，自动跳过 Dummy Scans)"""
+        self.logger.info(f"[3/8] 头动矫正 (流式)")
 
         bold_nii = nib.load(bold_path)
         bold_shape = bold_nii.shape
         bold_affine = bold_nii.affine.copy()
         bold_header = bold_nii.header.copy()
         n_timepoints = bold_shape[3]
-        #n_timepoints = bold_nii.shape[3]
         dataobj = bold_nii.dataobj
+
+        # ✅ 核心修复：遍历所有帧寻找最佳参考帧，彻底跳过 Dummy Scans (全0帧)
+        if ref_idx < 0:
+            self.logger.info("  🔍 正在自动寻找最佳参考帧 (跳过全黑 Dummy Scans)...")
+            max_mean = -1
+            best_idx = -1
+
+            for t in range(n_timepoints):
+                vol = np.asarray(dataobj[:, :, :, t]).astype(np.float32)
+                if np.isnan(vol).any() or np.isinf(vol).any():
+                    continue
+
+                mean_val = np.mean(vol)
+                if mean_val > max_mean:
+                    max_mean = mean_val
+                    best_idx = t
+
+                if t % 50 == 0:
+                    gc.collect()
+
+            if best_idx == -1 or max_mean <= 0:
+                self.logger.error("  ❌ 遍历所有帧后，未发现任何有效信号（全为 0 或 NaN）！")
+                raise ValueError("BOLD 数据全为 0 或无效，无法进行头动矫正")
+
+            ref_idx = best_idx
+            self.logger.info(f"  🎯 选定参考帧: {ref_idx} (均值: {max_mean:.2f})")
 
         # 提取参考帧并转为 ANTs 对象
         ref_data = np.asarray(dataobj[:, :, :, ref_idx]).astype(np.float32)
-        ref_img = ants.from_numpy(ref_data, origin=list(bold_nii.header.get_best_affine()[:3, 3]),
-                                  spacing=list(bold_nii.header.get_zooms()[:3]),
-                                  direction=self._get_direction_3x3_from_nibabel(bold_nii))
+
+        if np.max(ref_data) == 0 or np.isnan(ref_data).any():
+            self.logger.error("  ❌ 参考帧数据全为 0 或包含 NaN！")
+            raise ValueError("参考帧数据无效，无法进行头动矫正")
+
+        origin_3d = list(bold_header.get_best_affine()[:3, 3])
+        spacing_3d = list(bold_header.get_zooms()[:3])
+        direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+
+        ref_img = ants.from_numpy(ref_data, origin=origin_3d, spacing=spacing_3d, direction=direction_3d)
         del ref_data
 
-        mm, temp_raw = self._create_memmap(output_path, bold_nii.shape)
+        mm, temp_raw = self._create_memmap(output_path, bold_shape)
 
         try:
             for t in range(n_timepoints):
                 vol_data = np.asarray(dataobj[:, :, :, t]).astype(np.float32)
-                vol_img = ants.from_numpy(vol_data, origin=ref_img.origin,
-                                          spacing=ref_img.spacing, direction=ref_img.direction)
+
+                if np.max(vol_data) == 0 or np.isnan(vol_data).any():
+                    self.logger.warning(f"  ⚠️ 时间点 {t} 数据全为0或包含NaN，跳过配准，保留原数据")
+                    if n_timepoints > 1:
+                        mm[:, :, :, t] = vol_data
+                    else:
+                        mm[:] = vol_data
+                    del vol_data
+                    continue
+
+                vol_img = ants.from_numpy(vol_data, origin=origin_3d, spacing=spacing_3d, direction=direction_3d)
                 del vol_data
 
                 if t == ref_idx:
                     corrected_img = vol_img
                 else:
-                    reg = ants.registration(fixed=ref_img, moving=vol_img, type_of_transform='Rigid', verbose=False)
-                    corrected_img = reg['warpedmovout']
-                    self._cleanup_ants_image(reg)
+                    try:
+                        reg = ants.registration(fixed=ref_img, moving=vol_img, type_of_transform='Rigid', metric='MI',
+                                                verbose=False)
+                        corrected_img = reg['warpedmovout']
+                        self._cleanup_ants_image(reg)
+                    except Exception as e:
+                        self.logger.warning(f"  ⚠️ 时间点 {t} 配准失败 ({e})，使用原始数据")
+                        corrected_img = vol_img
 
                 if n_timepoints > 1:
                     mm[:, :, :, t] = corrected_img.numpy()
@@ -286,7 +367,7 @@ class RabbitFunctionalProcessor:
                 self._cleanup_ants_image(vol_img)
                 self._cleanup_ants_image(corrected_img)
 
-                if t % 50 == 0:
+                if t % 20 == 0:
                     mm.flush()
                     gc.collect()
             mm.flush()
@@ -297,6 +378,7 @@ class RabbitFunctionalProcessor:
             gc.collect()
 
         self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
+        self.logger.info("  ✅ 头动矫正完成")
         return output_path
 
     def slice_timing_correction_stream(self, bold_path: str, output_path: str,
