@@ -55,6 +55,16 @@ class RabbitFunctionalProcessor:
         if is_path: self._close_nibabel_file(nii)
         return code
 
+    def _get_direction_3x3_from_nibabel(self, nii):
+        """从 nibabel 提取 3x3 方向矩阵 (用于构建 ANTs 图像)"""
+        affine = nii.affine
+        zooms = nii.header.get_zooms()[:3]
+        rotation = affine[:3, :3].copy()
+        for i in range(3):
+            if zooms[i] > 1e-10:
+                rotation[:, i] /= zooms[i]
+        return rotation
+
     def _create_memmap(self, output_path: str, shape: tuple, dtype=np.float32) -> Tuple[np.memmap, str]:
         temp_raw = output_path.replace('.nii.gz', '.raw')
         if temp_raw == output_path: temp_raw += '.raw'
@@ -63,13 +73,28 @@ class RabbitFunctionalProcessor:
 
     def _save_from_memmap(self, temp_raw: str, output_path: str, shape: tuple,
                           affine: np.ndarray, header: nib.Nifti1Header, dtype=np.float32):
+        """从内存映射文件读取并保存为标准 NIfTI 格式，彻底修复 pixdim 冲突"""
         readonly_mm = np.memmap(temp_raw, dtype=dtype, mode='r', shape=shape)
-        nii_out = nib.Nifti1Image(readonly_mm, affine, header=header)
-        nii_out.header.set_data_dtype(dtype)
+
+        # ✅ 核心修复：彻底重建 Header，防止旧 pixdim 导致形状拉伸/压扁
+        new_header = nib.Nifti1Header()
+        new_header.set_data_dtype(dtype)
+
+        # 保留时间维度信息 (如果有)
+        if header is not None and len(header.get_zooms()) >= 4:
+            new_header['pixdim'][4] = header.get_zooms()[3]
+            new_header['dim'][0] = 4
+            new_header['dim'][4] = shape[3] if len(shape) == 4 else 1
+        else:
+            new_header['dim'][0] = 3
+
+        # ✅ 强制从 Affine 计算真实的 Spacing (Zooms) 并覆盖 pixdim！
+        zooms = np.sqrt(np.sum(affine[:3, :3] ** 2, axis=0))
+        new_header['pixdim'][1:4] = zooms
+
+        nii_out = nib.Nifti1Image(readonly_mm, affine, header=new_header)
         nii_out.header.set_qform(affine, code=1)
         nii_out.header.set_sform(affine, code=1)
-
-        # ✅ 核心修复 1：强制清除缩放因子，防止数据被错误缩放导致全 0 或空白
         nii_out.header['scl_slope'] = 0.0
         nii_out.header['scl_inter'] = 0.0
 
@@ -83,17 +108,12 @@ class RabbitFunctionalProcessor:
             time.sleep(0.1)
 
         if os.path.exists(temp_raw):
-            try: os.remove(temp_raw)
-            except PermissionError: self.logger.warning(f"  ⚠️ 临时文件仍被占用: {os.path.basename(temp_raw)}")
-            except Exception as e: self.logger.warning(f"  ⚠️ 删除临时文件失败: {e}")
-
-    def _get_direction_3x3_from_nibabel(self, nii):
-        affine = nii.affine
-        zooms = nii.header.get_zooms()[:3]
-        rotation = affine[:3, :3].copy()
-        for i in range(3):
-            if zooms[i] > 1e-10: rotation[:, i] /= zooms[i]
-        return rotation
+            try:
+                os.remove(temp_raw)
+            except PermissionError:
+                self.logger.warning(f"  ⚠️ 临时文件仍被占用: {os.path.basename(temp_raw)}")
+            except Exception as e:
+                self.logger.warning(f"  ⚠️ 删除临时文件失败: {e}")
 
     # ==========================================
     # 核心处理步骤
@@ -121,7 +141,8 @@ class RabbitFunctionalProcessor:
 
         spatial_shape = bold_shape[:3]
         new_spatial_shape = tuple(spatial_shape[int(transform[i, 0])] for i in range(3))
-        new_affine = orientations.inv_ornt_aff(transform, spatial_shape) @ bold_affine
+        #new_affine = orientations.inv_ornt_aff(transform, spatial_shape) @ bold_affine
+        new_affine = bold_affine @ orientations.inv_ornt_aff(transform, spatial_shape)
 
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
         out_shape = new_spatial_shape + (n_timepoints,) if n_timepoints > 1 else new_spatial_shape
@@ -132,22 +153,21 @@ class RabbitFunctionalProcessor:
         try:
             for t in range(n_timepoints):
                 vol = np.asarray(dataobj[:, :, :, t] if n_timepoints > 1 else dataobj).astype(np.float32)
-                # ✅ 核心修复 2：强制 C-contiguous，防止 MemMap 写入时内存错乱
                 reoriented_vol = np.ascontiguousarray(orientations.apply_orientation(vol, transform))
-                if n_timepoints > 1: mm[:, :, :, t] = reoriented_vol
-                else: mm[:] = reoriented_vol
+                if n_timepoints > 1:
+                    mm[:, :, :, t] = reoriented_vol
+                else:
+                    mm[:] = reoriented_vol
                 del vol, reoriented_vol
                 if t % 50 == 0: mm.flush(); gc.collect()
             mm.flush()
         finally:
-            del mm; gc.collect(); self._close_nibabel_file(bold_nii)
+            del mm;
+            gc.collect();
+            self._close_nibabel_file(bold_nii)
 
-        new_header = bold_header.copy()
-        new_header['dim'][1:4] = new_spatial_shape
-        if n_timepoints > 1: new_header['dim'][4] = n_timepoints
-        new_header['scl_slope'] = 0.0; new_header['scl_inter'] = 0.0
-
-        self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, new_header)
+        # ✅ 仅传递旧 header 用于保留 TR，_save_from_memmap 会彻底重建空间 Header
+        self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, bold_header)
         self.logger.info(f"  ✅ 方向统一完成，新方向: {t1w_axcodes}")
         return output_path
 
@@ -204,7 +224,19 @@ class RabbitFunctionalProcessor:
         if temp_ref_path == output_path: temp_ref_path += '.temp.nii.gz'
 
         dummy_data = np.ones(spatial_shape, dtype=np.uint8)
-        temp_ref_nii = nib.Nifti1Image(dummy_data, bold_affine, header=bold_header)
+
+        # ✅ 重建干净的 3D Header，确保 Spacing 与 Affine 绝对一致
+        ref_header = nib.Nifti1Header()
+        ref_header.set_data_dtype(np.uint8)
+        ref_header['dim'][0] = 3
+        ref_header['dim'][1:4] = spatial_shape
+        zooms = np.sqrt(np.sum(bold_affine[:3, :3] ** 2, axis=0))
+        ref_header['pixdim'][1:4] = zooms
+
+        temp_ref_nii = nib.Nifti1Image(dummy_data, bold_affine, header=ref_header)
+        temp_ref_nii.header.set_qform(bold_affine, code=1)
+        temp_ref_nii.header.set_sform(bold_affine, code=1)
+
         nib.save(temp_ref_nii, temp_ref_path)
         del dummy_data, temp_ref_nii
 
@@ -433,69 +465,133 @@ class RabbitFunctionalProcessor:
         self._cleanup_ants_image(mean_img); self._cleanup_ants_image(t1w_img); self._cleanup_ants_image(reg.get('warpedmovout'))
         return transform_paths
 
-    def apply_transforms_to_template_stream(self, bold_path: str, template_path: str,
-                                            transformlist: List[str], output_path: str) -> str:
-        self.logger.info(f"[8/8] 映射至模板空间 (极限内存优化)")
+    # def apply_transforms_to_template_stream(self, bold_path: str, template_path: str,
+    #                                         transformlist: List[str], output_path: str) -> str:
+    #     """步骤 8: 映射至模板空间 (流式 & 防 ITK 内存泄漏优化)"""
+    #     self.logger.info(f"[8/8] 映射至模板空间 (流式 & 内存防泄漏优化)")
+    #
+    #     # 1. 校验变换文件是否存在 (修复 TypeError 的前提)
+    #     for tf in transformlist:
+    #         if not os.path.exists(tf):
+    #             raise FileNotFoundError(f"❌ 变换文件不存在: {tf}")
+    #
+    #     template_img = ants.image_read(template_path)
+    #
+    #     # ✅ 模板体积校验，防止异常 Header 导致 OOM
+    #     if np.prod(template_img.shape) > 800_000_000:
+    #         self.logger.error("  ❌ 模板图像体积过大 (>8亿体素)，可能存在 Header 错误！")
+    #         raise ValueError("模板图像体积过大，请检查模板文件")
+    #
+    #     bold_nii = nib.load(bold_path)
+    #     n_timepoints = bold_nii.shape[3]
+    #     dataobj = bold_nii.dataobj
+    #     out_shape = template_img.shape + (n_timepoints,)
+    #     mm, temp_raw = self._create_memmap(output_path, out_shape)
+    #
+    #     origin_3d = list(bold_nii.header.get_best_affine()[:3, 3])
+    #     spacing_3d = list(bold_nii.header.get_zooms()[:3])
+    #     direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+    #
+    #     # ✅ 引入 psutil 进行内存监控
+    #     try:
+    #         import psutil
+    #         process = psutil.Process()
+    #         has_psutil = True
+    #     except ImportError:
+    #         has_psutil = False
+    #
+    #     try:
+    #         for t in range(n_timepoints):
+    #             vol_data = np.asarray(dataobj[:, :, :, t]).astype(np.float32)
+    #             vol_img = ants.from_numpy(vol_data, origin=origin_3d, spacing=spacing_3d, direction=direction_3d)
+    #             del vol_data
+    #
+    #             # ✅ 修复 TypeError：必须使用字符串路径列表！
+    #             warped_img = ants.apply_transforms(
+    #                 fixed=template_img, moving=vol_img,
+    #                 transformlist=transformlist, interpolator='linear', verbose=False
+    #             )
+    #
+    #             mm[:, :, :, t] = warped_img.numpy()
+    #
+    #             # ✅ 彻底清理 ANTs 对象
+    #             self._cleanup_ants_image(vol_img)
+    #             self._cleanup_ants_image(warped_img)
+    #
+    #             # ✅ 核心防泄漏机制：每 10 帧强制刷新并深度清理内存
+    #             if t % 10 == 0:
+    #                 mm.flush()
+    #                 gc.collect()
+    #
+    #                 if has_psutil:
+    #                     mem_gb = process.memory_info().rss / 1024 / 1024 / 1024
+    #                     self.logger.info(f"  📊 进度 {t + 1}/{n_timepoints}, 内存占用: {mem_gb:.2f} GB")
+    #
+    #                     # 🚨 熔断机制：如果内存超过 16GB，说明 ITK 发生严重泄漏，立即警告
+    #                     if mem_gb > 16.0:
+    #                         self.logger.warning(f"  ⚠️ 警告: 内存占用过高 ({mem_gb:.2f} GB)，ITK 可能存在内存泄漏！")
+    #
+    #         mm.flush()
+    #     finally:
+    #         del mm
+    #         self._cleanup_ants_image(template_img)
+    #         self._close_nibabel_file(bold_nii)
+    #         gc.collect()
+    #
+    #     header = nib.Nifti1Header()
+    #     header.set_data_dtype(np.float32)
+    #     header['pixdim'][1:4] = template_img.spacing
+    #     header['scl_slope'] = 0.0;
+    #     header['scl_inter'] = 0.0
+    #     self._save_from_memmap(temp_raw, output_path, out_shape, template_img.direction, header)
+    #     self.logger.info("  ✅ 映射至模板空间完成")
+    #     return output_path
+
+    def apply_transforms_to_template_native_4d(self, bold_path: str, template_path: str,
+                                               transformlist: List[str], output_path: str) -> str:
+        """步骤 8: 映射至模板空间 (ANTs 原生 4D 引擎驱动，彻底消灭 I/O 饱和)"""
+        self.logger.info(f"[8/8] 映射至模板空间 (ANTs 原生 4D 模式)")
+
+        # 1. 校验文件
+        for tf in transformlist:
+            if not os.path.exists(tf):
+                raise FileNotFoundError(f"❌ 变换文件不存在: {tf}")
+
+        # 2. 读取 3D 模板 (Fixed)
         template_img = ants.image_read(template_path)
 
-        # ✅ 核心修复 4：模板体积校验，防止异常 Header 导致 OOM
-        if np.prod(template_img.shape) > 800_000_000:
-            self.logger.error("  ❌ 模板图像体积过大 (>8亿体素)，可能存在 Header 错误！")
-            raise ValueError("模板图像体积过大，请检查模板文件")
+        # 3. ✅ 核心：直接读取完整的 4D BOLD (Moving)
+        # 注意：为了发挥最大性能，建议 bold_path 是未压缩的 .nii 格式
+        bold_4d_img = ants.image_read(bold_path)
 
-        bold_nii = nib.load(bold_path)
-        n_timepoints = bold_nii.shape[3]
-        dataobj = bold_nii.dataobj
-        out_shape = template_img.shape + (n_timepoints,)
-        mm, temp_raw = self._create_memmap(output_path, out_shape)
-
-        # ✅ 核心修复 5：预加载 Transform 对象到 C++ 内存池，彻底避免循环中反复读取几十 GB 的 Warp 文件！
-        self.logger.info("  🚀 预加载变换场至内存 (避免 I/O 饱和)...")
-        preloaded_transforms = []
-        for tf in transformlist:
-            try:
-                preloaded_transforms.append(ants.read_transform(tf))
-            except Exception as e:
-                self.logger.error(f"  ❌ 读取变换文件失败: {tf} - {e}")
-                raise
-
-        origin_3d = list(bold_nii.header.get_best_affine()[:3, 3])
-        spacing_3d = list(bold_nii.header.get_zooms()[:3])
-        direction_3d = self._get_direction_3x3_from_nibabel(bold_nii)
+        self.logger.info(f"  🚀 启动 C++ 原生 4D 映射引擎 (imagetype=3: Time Series)...")
+        self.logger.info(f"  📦 4D BOLD 形状: {bold_4d_img.shape}, 帧数: {bold_4d_img.shape[3]}")
 
         try:
-            for t in range(n_timepoints):
-                vol_data = np.asarray(dataobj[:, :, :, t]).astype(np.float32)
-                vol_img = ants.from_numpy(vol_data, origin=origin_3d, spacing=spacing_3d, direction=direction_3d)
-                del vol_data
+            # ✅ 核心调用：传入完整的 4D 图像，并显式指定 imagetype=3 (Time Series)
+            # 此时 Warp 场在 C++ 层仅加载 1 次，ITK 内部多线程处理所有时间帧！
+            warped_4d_img = ants.apply_transforms(
+                fixed=template_img,
+                moving=bold_4d_img,
+                transformlist=transformlist,
+                interpolator='linear',
+                imagetype=3,  # <--- 关键参数：告诉 ITK 这是 4D 时间序列
+                verbose=False
+            )
 
-                # 使用预加载的 Transform 对象列表
-                warped_img = ants.apply_transforms(
-                    fixed=template_img, moving=vol_img,
-                    transformlist=preloaded_transforms, interpolator='linear', verbose=False
-                )
+            self.logger.info("  ✅ C++ 引擎映射完成，正在写入硬盘...")
 
-                mm[:, :, :, t] = warped_img.numpy()
-                self._cleanup_ants_image(vol_img)
-                self._cleanup_ants_image(warped_img)
+            # 4. 保存结果
+            ants.image_write(warped_4d_img, output_path)
 
-                if t % 10 == 0:
-                    mm.flush()
-                    gc.collect() # 强制清理 ITK 内存池
-            mm.flush()
         finally:
-            del mm
+            # 5. 集中清理 C++ 内存池
             self._cleanup_ants_image(template_img)
-            for t_obj in preloaded_transforms:
-                self._cleanup_ants_image(t_obj)
-            self._close_nibabel_file(bold_nii)
+            self._cleanup_ants_image(bold_4d_img)
+            self._cleanup_ants_image(warped_4d_img)
             gc.collect()
 
-        header = nib.Nifti1Header()
-        header.set_data_dtype(np.float32)
-        header['pixdim'][1:4] = template_img.spacing
-        header['scl_slope'] = 0.0; header['scl_inter'] = 0.0
-        self._save_from_memmap(temp_raw, output_path, out_shape, template_img.direction, header)
+        self.logger.info("  ✅ 映射至模板空间完成 (原生 4D)")
         return output_path
 
     # ==========================================
@@ -553,7 +649,8 @@ class RabbitFunctionalProcessor:
             cb(85, "步骤 8/8: 映射至模板空间...")
             p_bold_template = str(output_dir / "08_bold_in_template_space.nii.gz")
             full_transformlist = t1_to_template_transforms + bold2t1w_transforms
-            self.apply_transforms_to_template_stream(p_bold_n4, template_path, full_transformlist, p_bold_template)
+            # self.apply_transforms_to_template_stream(p_bold_n4, template_path, full_transformlist, p_bold_template)#原函数调用
+            self.apply_transforms_to_template_native_4d(p_bold_n4, template_path, full_transformlist, p_bold_template)
             results["outputs"]["bold_in_template"] = p_bold_template; results["steps_completed"].append("template_mapping")
 
             cb(100, "处理完成"); self.logger.info("✅ 流水线执行成功")
