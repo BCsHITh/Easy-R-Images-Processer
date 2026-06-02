@@ -781,43 +781,24 @@ class RabbitFunctionalProcessor:
         del mask_data_np, mask_nii_out
 
         # 4. 🚀 核心：使用 ANTs 进行刚性配准 (Mask -> BOLD)
-        self.logger.info("  🔄 正在执行 Mask 到 BOLD 的刚性配准...  ")
+        self.logger.info("  🔄 正在将 Mask 重采样至 BOLD 物理网格...")
         bold_ref_ants = ants.image_read(temp_ref_path)
-
-        # ✅ 核心修复：使用 image_read 替代 from_numpy，彻底消灭坐标系反转 Bug
         mask_img_ants = ants.image_read(temp_mask_path)
 
         try:
-            reg = ants.registration(
-                fixed=bold_ref_ants,
-                moving=mask_img_ants,
-                type_of_transform='Rigid',
-                metric='MI',
+            # 直接使用物理 Affine 进行最近邻重采样，彻底避免配准跑飞
+            resampled_mask_img = ants.resample_image_to_target(
+                image=mask_img_ants,  # ✅ 核心修复：参数名必须是 image
+                target=bold_ref_ants,
+                interp_type='nearestNeighbor',
                 verbose=False
-            )
-            # 将 Mask 重采样到 BOLD 空间
-            resampled_mask_img = ants.apply_transforms(
-                fixed=bold_ref_ants,
-                moving=mask_img_ants,
-                transformlist=reg['fwdtransforms'],
-                interpolator='nearestNeighbor'
             )
             mask_data = resampled_mask_img.numpy() > 0
 
-            # ✅ 修复：reg 是字典，不能当作图像清理。需清理 reg 中包含的图像对象
-            if 'warpedmovout' in reg and reg['warpedmovout'] is not None:
-                self._cleanup_ants_image(reg['warpedmovout'])
-            if 'warpedfixout' in reg and reg['warpedfixout'] is not None:
-                self._cleanup_ants_image(reg['warpedfixout'])
             self._cleanup_ants_image(resampled_mask_img)
         except Exception as e:
-            self.logger.warning(f"  ⚠️ 配准失败 ({e})，尝试直接重采样... ")
-            # 降级方案：直接重采样（依赖头文件准确性）
-            resampled_mask_img = ants.resample_image_to_target(
-                mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
-            )
-            mask_data = resampled_mask_img.numpy() > 0
-            self._cleanup_ants_image(resampled_mask_img)
+            self.logger.error(f"  ❌ 重采样失败: {e}")
+            raise ValueError("Mask 重采样失败，请检查 Step 1 的 Affine 是否正确")
 
         self._cleanup_ants_image(bold_ref_ants)
         self._cleanup_ants_image(mask_img_ants)
