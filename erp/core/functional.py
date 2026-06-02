@@ -784,8 +784,8 @@ class RabbitFunctionalProcessor:
     #     return output_path
 
     def apply_mask_stream(self, bold_path: str, mask_path: str, output_path: str) -> str:
-        """步骤 2: 掩膜配对 (流式，带多重空间检验与自动保底机制)"""
-        self.logger.info(f"[2/8] 应用脑掩膜 (流式，多重检验 & 保底版)")
+        """步骤 2: 掩膜配对 (流式，三重装甲自适应对齐版)"""
+        self.logger.info(f"[2/8] 应用脑掩膜 (流式，三重装甲自适应版)")
 
         # 1. 读取 BOLD 和 Mask 元数据
         bold_nii = nib.load(bold_path)
@@ -805,36 +805,26 @@ class RabbitFunctionalProcessor:
             np.float32)
 
         # ==========================================
-        # 🚀 检验机制 1：物理质心距离校验
+        # 🛡️ 装甲 1：物理质心预对齐 (无视头文件 Origin)
         # ==========================================
-        (bold_min, bold_max), bold_com = self._get_content_bbox_and_com(first_frame, bold_affine)
-        (mask_min, mask_max), mask_com = self._get_content_bbox_and_com(mask_data_np, mask_affine)
+        bold_com = self._compute_numpy_com(first_frame, bold_affine)
+        mask_com = self._compute_numpy_com(mask_data_np, mask_affine)
 
-        self.logger.info(
-            f"  📏 BOLD 物理边界: X[{bold_min[0]:.1f}, {bold_max[0]:.1f}] Y[{bold_min[1]:.1f}, {bold_max[1]:.1f}] Z[{bold_min[2]:.1f}, {bold_max[2]:.1f}]")
-        self.logger.info(
-            f"  📏 Mask 物理边界: X[{mask_min[0]:.1f}, {mask_max[0]:.1f}] Y[{mask_min[1]:.1f}, {mask_max[1]:.1f}] Z[{mask_min[2]:.1f}, {mask_max[2]:.1f}]")
         self.logger.info(f"  📍 BOLD 内容质心: {bold_com.round(1)} mm")
         self.logger.info(f"  📍 Mask 内容质心: {mask_com.round(1)} mm")
 
-        com_distance = np.linalg.norm(bold_com - mask_com)
-        self.logger.info(f"  📐 质心欧氏距离: {com_distance:.2f} mm")
+        translation_vec = bold_com - mask_com
+        self.logger.info(f"  🔄 强制质心对齐平移: {translation_vec.round(1)} mm")
 
-        final_mask_affine = mask_affine.copy()
-
-        # 兔脑尺寸通常 < 50mm，质心距离 > 20mm 说明坐标系严重撒谎
-        if com_distance > 20.0:
-            self.logger.warning(f"  ⚠️ 检验未通过: 质心距离过大 ({com_distance:.1f}mm)，判定为头文件坐标系损坏！")
-            self.logger.info("  🛠️ 触发自动纠正: 基于内容质心强制平移 Mask...")
-            translation_vec = bold_com - mask_com
-            final_mask_affine[:3, 3] += translation_vec
-            self.logger.info(f"  🔄 应用平移向量: {translation_vec.round(1)} mm")
+        # 修正 Mask 的 Affine (预对齐)
+        pre_aligned_mask_affine = mask_affine.copy()
+        pre_aligned_mask_affine[:3, 3] += translation_vec
 
         # 准备临时文件
         temp_ref_path = output_path.replace('.nii.gz', '_temp_bold_ref.nii.gz')
-        temp_mask_path = output_path.replace('.nii.gz', '_temp_mask.nii.gz')
+        temp_mask_pre_path = output_path.replace('.nii.gz', '_temp_mask_pre.nii.gz')
         if temp_ref_path == output_path: temp_ref_path += '.temp.nii.gz'
-        if temp_mask_path == output_path: temp_mask_path += '.temp.nii.gz'
+        if temp_mask_pre_path == output_path: temp_mask_pre_path += '.temp.nii.gz'
 
         # 保存 BOLD 参考帧
         ref_nii = nib.Nifti1Image(first_frame, bold_affine)
@@ -843,35 +833,64 @@ class RabbitFunctionalProcessor:
         nib.save(ref_nii, temp_ref_path)
         del first_frame, ref_nii
 
-        # 保存 Mask (使用可能被纠正过的 Affine)
-        mask_nii_out = nib.Nifti1Image(mask_data_np.astype(np.uint8), final_mask_affine, header=mask_header)
-        mask_nii_out.header.set_qform(final_mask_affine, code=1)
-        mask_nii_out.header.set_sform(final_mask_affine, code=1)
-        nib.save(mask_nii_out, temp_mask_path)
+        # 保存预对齐的 Mask
+        mask_nii_out = nib.Nifti1Image(mask_data_np.astype(np.uint8), pre_aligned_mask_affine, header=mask_header)
+        mask_nii_out.header.set_qform(pre_aligned_mask_affine, code=1)
+        mask_nii_out.header.set_sform(pre_aligned_mask_affine, code=1)
+        nib.save(mask_nii_out, temp_mask_pre_path)
         del mask_data_np, mask_nii_out
 
-        # 2. ANTs 重采样
+        # 2. ANTs 读取
         bold_ref_ants = ants.image_read(temp_ref_path)
-        mask_img_ants = ants.image_read(temp_mask_path)
+        mask_pre_ants = ants.image_read(temp_mask_pre_path)
+
+        # ==========================================
+        # 🛡️ 装甲 2：高斯模糊概率图 MI 配准 (赋予梯度，锁钥匹配)
+        # ==========================================
+        self.logger.info("  🧠 生成高斯模糊概率图，启动 MI 边缘锁定...")
+        mask_prob_np = mask_pre_ants.numpy().astype(np.float32)
+        mask_prob_np = gaussian_filter(mask_prob_np, sigma=2.0)  # 模糊边缘，恢复梯度
+
+        mask_prob_ants = ants.from_numpy(
+            mask_prob_np,
+            origin=mask_pre_ants.origin,
+            spacing=mask_pre_ants.spacing,
+            direction=mask_pre_ants.direction
+        )
 
         try:
-            resampled_mask_img = ants.resample_image_to_target(
-                image=mask_img_ants,
-                target=bold_ref_ants,
-                interp_type='nearestNeighbor',
+            # 此时两者质心已重合，MI 只需微调旋转和 EPI 畸变，绝对不会跑飞
+            reg = ants.registration(
+                fixed=bold_ref_ants,
+                moving=mask_prob_ants,
+                type_of_transform='Rigid',
+                metric='MI',
                 verbose=False
             )
+
+            # 将变换应用到原始的二值 Mask 上
+            resampled_mask_img = ants.apply_transforms(
+                fixed=bold_ref_ants,
+                moving=mask_pre_ants,  # 使用预对齐后的二值图
+                transformlist=reg['fwdtransforms'],
+                interpolator='nearestNeighbor'
+            )
             mask_data = resampled_mask_img.numpy() > 0
+
+            if 'warpedmovout' in reg and reg['warpedmovout'] is not None:
+                self._cleanup_ants_image(reg['warpedmovout'])
             self._cleanup_ants_image(resampled_mask_img)
+            self.logger.info("  ✅ MI 边缘锁定成功")
         except Exception as e:
-            self.logger.error(f"  ❌ 重采样失败: {e}")
-            raise ValueError("Mask 重采样失败")
+            self.logger.warning(f"  ⚠️ MI 配准失败 ({e})，降级使用质心预对齐结果...")
+            mask_data = mask_pre_ants.numpy() > 0
 
         self._cleanup_ants_image(bold_ref_ants)
-        self._cleanup_ants_image(mask_img_ants)
+        self._cleanup_ants_image(mask_pre_ants)
+        self._cleanup_ants_image(mask_prob_ants)
 
         # 清理临时文件
-        for p in [temp_ref_path, temp_mask_path]:
+        for p in [temp_ref_path, temp_mask_pre_path]:
             if os.path.exists(p):
                 try:
                     os.remove(p)
@@ -879,34 +898,32 @@ class RabbitFunctionalProcessor:
                     pass
 
         # ==========================================
-        # 🛡️ 检验机制 2：覆盖率校验 (终极保底)
+        # 🛡️ 装甲 3：FOV 截断保护 (切除无效真空区域)
         # ==========================================
+        self.logger.info("  ✂️ 启动 FOV 截断保护，切除 BOLD 视野外的无效 Mask...")
+        # 重新读取 BOLD 第一帧用于生成内容边界
+        bold_nii_reload = nib.load(bold_path)
+        bold_first = np.asarray(
+            bold_nii_reload.dataobj[:, :, :, 0] if len(bold_shape) == 4 else bold_nii_reload.dataobj).astype(np.float32)
+        self._close_nibabel_file(bold_nii_reload)
+
+        # 提取 BOLD 真实信号边界 (排除背景噪声)
+        non_zero_bold = bold_first[bold_first > 0]
+        if len(non_zero_bold) > 0:
+            bold_threshold = np.percentile(non_zero_bold, 10)
+            bold_content_mask = bold_first > bold_threshold
+        else:
+            bold_content_mask = bold_first > 0
+
+        # 取交集：确保最终 Mask 绝对不会超出 BOLD 实际有信号的区域
+        mask_data = mask_data & bold_content_mask
+
         coverage = np.sum(mask_data) / mask_data.size
-        self.logger.info(f"  📊 重采样后 Mask 脑组织覆盖率: {coverage * 100:.2f}%")
+        self.logger.info(f"  📊 最终 Mask 脑组织覆盖率: {coverage * 100:.2f}%")
 
-        if coverage < 0.05:  # 覆盖率低于 5% 判定为彻底失效
-            self.logger.warning(f"  🚨 检验未通过: 外部 Mask 覆盖率极低 ({coverage * 100:.1f}%)，彻底失效！")
-            self.logger.info("  🛡️ 触发终极保底: 抛弃外部 Mask，基于 BOLD 自体生成 Mask...")
-
-            # 重新读取 BOLD 第一帧用于生成 Mask
-            bold_nii_reload = nib.load(bold_path)
-            bold_first = np.asarray(
-                bold_nii_reload.dataobj[:, :, :, 0] if len(bold_shape) == 4 else bold_nii_reload.dataobj).astype(
-                np.float32)
-            self._close_nibabel_file(bold_nii_reload)
-
-            # 使用百分位阈值分割避开背景噪声
-            non_zero_voxels = bold_first[bold_first > 0]
-            if len(non_zero_voxels) > 0:
-                threshold = np.percentile(non_zero_voxels, 20)
-                mask_data = bold_first > threshold
-            else:
-                mask_data = bold_first > 0
-
-            # 形态学闭运算填充空洞，确保脑组织连贯
-            from scipy.ndimage import binary_closing, binary_fill_holes
-            mask_data = binary_fill_holes(binary_closing(mask_data, iterations=2))
-            self.logger.info("  ✅ 自体 Mask 生成完毕，流水线继续...")
+        if np.sum(mask_data) == 0:
+            self.logger.error("  ❌ 严重错误: 三重装甲对齐后 Mask 依然全为 0！")
+            raise ValueError("Mask 对齐后全为 0，请检查 BOLD 与 Mask 的模态差异")
 
         # 3. 流式应用 Mask 到 4D BOLD
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
@@ -930,7 +947,7 @@ class RabbitFunctionalProcessor:
             self._close_nibabel_file(bold_nii)
 
         self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
-        self.logger.info("  ✅ 掩膜应用完成，空间检验通过")
+        self.logger.info("  ✅ 掩膜应用完成，三重装甲校验通过")
         return output_path
 
     def motion_correction_stream(self, bold_path: str, output_path: str, ref_idx: int = -1) -> str:
