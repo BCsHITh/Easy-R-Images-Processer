@@ -765,21 +765,25 @@ class RabbitFunctionalProcessor:
         mask_nii = nib.load(mask_path)
         mask_data_np = np.asanyarray(mask_nii.dataobj) > 0
         mask_affine = mask_nii.affine.copy()
+        mask_header = mask_nii.header.copy()
         self._close_nibabel_file(mask_nii)
 
+        temp_mask_path = output_path.replace('.nii.gz', '_temp_mask.nii.gz')
+        if temp_mask_path == output_path: temp_mask_path += '.temp.nii.gz'
 
+        # 保存为 uint8 节省空间，并强制写入 qform/sform 确保 ANTs 读取绝对正确
+        mask_nii_out = nib.Nifti1Image(mask_data_np.astype(np.uint8), mask_affine, header=mask_header)
+        mask_nii_out.header.set_qform(mask_affine, code=1)
+        mask_nii_out.header.set_sform(mask_affine, code=1)
+        nib.save(mask_nii_out, temp_mask_path)
+        del mask_data_np, mask_nii_out
 
         # 4. 🚀 核心：使用 ANTs 进行刚性配准 (Mask -> BOLD)
-        self.logger.info("  🔄 正在执行 Mask 到 BOLD 的刚性配准... ")
+        self.logger.info("  🔄 正在执行 Mask 到 BOLD 的刚性配准...  ")
         bold_ref_ants = ants.image_read(temp_ref_path)
 
-        # ✅ 修复：origin 和 spacing 必须转换为 list，不能是 numpy array
-        mask_img_ants = ants.from_numpy(
-            mask_data_np.astype(np.float32),
-            origin=mask_affine[:3, 3].tolist(),  # ✅ 修复：.tolist()
-            spacing=np.sqrt(np.sum(mask_affine[:3, :3] ** 2, axis=0)).tolist(),  # ✅ 修复：.tolist()
-            direction=mask_affine[:3, :3] / np.sqrt(np.sum(mask_affine[:3, :3] ** 2, axis=0))
-        )
+        # ✅ 核心修复：使用 image_read 替代 from_numpy，彻底消灭坐标系反转 Bug
+        mask_img_ants = ants.image_read(temp_mask_path)
 
         try:
             reg = ants.registration(
@@ -812,11 +816,12 @@ class RabbitFunctionalProcessor:
         self._cleanup_ants_image(mask_img_ants)
 
         # 清理临时参考文件
-        if os.path.exists(temp_ref_path):
-            try:
-                os.remove(temp_ref_path)
-            except:
-                pass
+        for p in [temp_ref_path, temp_mask_path]:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except:
+                    pass
 
         # 诊断
         mask_voxel_count = np.sum(mask_data)
