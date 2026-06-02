@@ -7,6 +7,8 @@ import gc
 import os
 import shutil
 import time
+import hashlib
+import tempfile
 import numpy as np
 import nibabel as nib
 from nibabel import orientations
@@ -482,15 +484,10 @@ class RabbitFunctionalProcessor:
         t1w_dir = t1w_affine[:3, :3] / np.sqrt(np.sum(t1w_affine[:3, :3] ** 2, axis=0))
 
         # 2. 构建全新的 3x3 矩阵 (T1w 的方向 * BOLD 的 Spacing)
-        new_3x3 = t1w_dir * bold_spacing
-
-        # ✅ 核心数学：如果 Flip 数据，必须同步翻转 Direction 列向量！
-        if flip_x: new_3x3[:, 0] = -new_3x3[:, 0]
-        if flip_y: new_3x3[:, 1] = -new_3x3[:, 1]
-        if flip_z: new_3x3[:, 2] = -new_3x3[:, 2]
+        original_3x3 = t1w_dir * bold_spacing
+        new_3x3 = original_3x3.copy()
 
         # 3. 计算新的 Origin (物理原点)
-        # 当我们在 NumPy 中 flip 数据时，数据的起点变了，Origin 必须沿着该轴平移 (shape-1)*spacing
         t1w_origin = t1w_affine[:3, 3].copy()
         new_origin = t1w_origin.copy()
 
@@ -500,10 +497,15 @@ class RabbitFunctionalProcessor:
         if flip_y: shift_voxels[1] = spatial_shape[1] - 1
         if flip_z: shift_voxels[2] = spatial_shape[2] - 1
 
-        # Origin 平移公式: New_Origin = Old_Origin + Direction_Matrix @ Shift_Voxels
-        new_origin += new_3x3 @ shift_voxels
+        # ✅ 核心数学修复：必须使用翻转前的方向矩阵 (original_3x3) 来计算 Origin 平移！
+        new_origin += original_3x3 @ shift_voxels
 
-        # 组装最终 Affine
+        # ✅ 然后再翻转 Direction 列向量
+        if flip_x: new_3x3[:, 0] = -new_3x3[:, 0]
+        if flip_y: new_3x3[:, 1] = -new_3x3[:, 1]
+        if flip_z: new_3x3[:, 2] = -new_3x3[:, 2]
+
+        # 🚨 补全缺失的代码：组装最终的 4x4 Affine 矩阵 (千万别漏了这一步！)
         new_affine = np.eye(4)
         new_affine[:3, :3] = new_3x3
         new_affine[:3, 3] = new_origin
@@ -801,7 +803,12 @@ class RabbitFunctionalProcessor:
                 interpolator='nearestNeighbor'
             )
             mask_data = resampled_mask_img.numpy() > 0
-            self._cleanup_ants_image(reg)
+
+            # ✅ 修复：reg 是字典，不能当作图像清理。需清理 reg 中包含的图像对象
+            if 'warpedmovout' in reg and reg['warpedmovout'] is not None:
+                self._cleanup_ants_image(reg['warpedmovout'])
+            if 'warpedfixout' in reg and reg['warpedfixout'] is not None:
+                self._cleanup_ants_image(reg['warpedfixout'])
             self._cleanup_ants_image(resampled_mask_img)
         except Exception as e:
             self.logger.warning(f"  ⚠️ 配准失败 ({e})，尝试直接重采样... ")
