@@ -49,10 +49,16 @@ class RabbitFunctionalProcessor:
             gc.collect()
 
     def _get_axcodes(self, nii_or_path) -> Tuple[str, ...]:
+        """获取 NIfTI 图像的方向编码，使用 get_best_affine 确保解析绝对准确"""
         is_path = isinstance(nii_or_path, str)
         nii = nib.load(nii_or_path) if is_path else nii_or_path
-        code = nib.orientations.aff2axcodes(nii.affine)
-        if is_path: self._close_nibabel_file(nii)
+
+        # ✅ 核心修复 3：使用 get_best_affine 防范 sform_code=0 的陷阱
+        affine = nii.header.get_best_affine()
+        code = nib.orientations.aff2axcodes(affine)
+
+        if is_path:
+            self._close_nibabel_file(nii)
         return code
 
     def _get_direction_3x3_from_nibabel(self, nii):
@@ -65,6 +71,91 @@ class RabbitFunctionalProcessor:
                 rotation[:, i] /= zooms[i]
         return rotation
 
+    def auto_detect_orientation(self, bold_path: str, t1w_path: str):
+        """
+        🚀 终极降维打击：48 方向自动盲搜标定器 (基于 3D 形态互信息)
+        彻底抛弃损坏的头文件，直接比较 BOLD 与 T1w 的大脑轮廓相似度！
+        """
+        self.logger.info("🚀 启动 48 方向自动盲搜标定器...")
+        import itertools
+        from scipy.ndimage import zoom as scipy_zoom
+
+        # 1. 读取数据 (仅读取 BOLD 第一帧)
+        bold_nii = nib.load(bold_path)
+        bold_data = np.asanyarray(
+            bold_nii.dataobj[:, :, :, 0] if len(bold_nii.shape) == 4 else bold_nii.dataobj).astype(np.float32)
+        self._close_nibabel_file(bold_nii)
+
+        t1w_nii = nib.load(t1w_path)
+        t1w_data = np.asanyarray(t1w_nii.dataobj).astype(np.float32)
+        self._close_nibabel_file(t1w_nii)
+
+        # 2. 将 T1w 粗略缩放到 BOLD 的 Shape，作为参考基准
+        scale_to_bold_shape = tuple(b / t for b, t in zip(bold_data.shape, t1w_data.shape))
+        t1w_resized = scipy_zoom(t1w_data, scale_to_bold_shape, order=1)
+
+        def normalize(img):
+            img = img - np.min(img)
+            if np.max(img) > 0: img = img / np.max(img)
+            return img
+
+        t1w_norm = normalize(t1w_resized)
+
+        best_score = -np.inf
+        best_axes = None
+        best_flips = None
+
+        # 3. 生成 6 种 Permutation 和 8 种 Flip (共 48 种)
+        perms = list(itertools.permutations([0, 1, 2]))
+        flips = list(itertools.product([False, True], repeat=3))
+
+        self.logger.info(f"  🔍 共需测试 {len(perms) * len(flips)} 种空间组合，请稍候...")
+
+        for axes in perms:
+            # 转置 BOLD
+            bold_transposed = np.transpose(bold_data, axes)
+
+            # 将转置后的 BOLD 缩放到 T1w_resized 的 shape，以便计算 MI
+            scale_for_mi = tuple(t / b for t, b in zip(t1w_resized.shape, bold_transposed.shape))
+            bold_resized = scipy_zoom(bold_transposed, scale_for_mi, order=1)
+
+            for flip_x, flip_y, flip_z in flips:
+                test_vol = bold_resized.copy()
+                if flip_x: test_vol = np.flip(test_vol, axis=0)
+                if flip_y: test_vol = np.flip(test_vol, axis=1)
+                if flip_z: test_vol = np.flip(test_vol, axis=2)
+
+                test_norm = normalize(test_vol)
+
+                # 计算互信息
+                score = self._compute_mutual_information(test_norm, t1w_norm)
+
+                if score > best_score:
+                    best_score = score
+                    best_axes = axes
+                    best_flips = (flip_x, flip_y, flip_z)
+
+        self.logger.info("🎉 自动标定完成！")
+        self.logger.info(f"  🏆 最佳 Permutation (axes): {best_axes}")
+        self.logger.info(f"  🏆 最佳 Flip (x,y,z): {best_flips}")
+        self.logger.info(f"  📊 最高互信息得分: {best_score:.4f}")
+        self.logger.info("💡 请将上述 axes 和 flips 告诉我，我将为您生成最终的量产代码！")
+
+        return best_axes, best_flips
+
+    def _compute_mutual_information(self, img1, img2, bins=32):
+        """计算两个 3D 图像的互信息 (Mutual Information)"""
+        i1 = img1.flatten()
+        i2 = img2.flatten()
+        c_xy = np.histogram2d(i1, i2, bins=bins)[0]
+        pxy = c_xy / float(np.sum(c_xy))
+        px = np.sum(pxy, axis=1)
+        py = np.sum(pxy, axis=0)
+        px_py = px[:, None] * py[None, :]
+        nzs = pxy > 0
+        # 防止 log(0)
+        return np.sum(pxy[nzs] * np.log(pxy[nzs] / px_py[nzs] + 1e-10))
+
     def _create_memmap(self, output_path: str, shape: tuple, dtype=np.float32) -> Tuple[np.memmap, str]:
         temp_raw = output_path.replace('.nii.gz', '.raw')
         if temp_raw == output_path: temp_raw += '.raw'
@@ -73,36 +164,46 @@ class RabbitFunctionalProcessor:
 
     def _save_from_memmap(self, temp_raw: str, output_path: str, shape: tuple,
                           affine: np.ndarray, header: nib.Nifti1Header, dtype=np.float32):
-        """从内存映射文件读取并保存为标准 NIfTI 格式，彻底修复 pixdim 冲突"""
+        """从内存映射文件读取并保存为标准 NIfTI 格式，彻底修复方向与维度冲突"""
         readonly_mm = np.memmap(temp_raw, dtype=dtype, mode='r', shape=shape)
 
-        # ✅ 核心修复：彻底重建 Header，防止旧 pixdim 导致形状拉伸/压扁
+        # ✅ 彻底重建 Header，摒弃旧 Header 中的脏数据
         new_header = nib.Nifti1Header()
         new_header.set_data_dtype(dtype)
 
-        # 保留时间维度信息 (如果有)
-        if header is not None and len(header.get_zooms()) >= 4:
-            new_header['pixdim'][4] = header.get_zooms()[3]
+        # ✅ 核心修复 4：统一时间维处理，避免 header 维数与数据形状冲突
+        if len(shape) == 4:
             new_header['dim'][0] = 4
-            new_header['dim'][4] = shape[3] if len(shape) == 4 else 1
+            new_header['dim'][4] = shape[3]
+            if header is not None and len(header.get_zooms()) >= 4:
+                new_header['pixdim'][4] = header.get_zooms()[3]  # 保留 TR
         else:
             new_header['dim'][0] = 3
 
-        # ✅ 强制从 Affine 计算真实的 Spacing (Zooms) 并覆盖 pixdim！
+        new_header['dim'][1:4] = shape[:3]
+
+        # 强制从 Affine 计算真实的 Spacing (Zooms)
         zooms = np.sqrt(np.sum(affine[:3, :3] ** 2, axis=0))
         new_header['pixdim'][1:4] = zooms
 
         nii_out = nib.Nifti1Image(readonly_mm, affine, header=new_header)
+
+        # ✅ 核心修复 2：显式调用 set_sform 和 set_qform 并强制设置 code=1
+        # 这能告诉 ITK-SNAP/FSLeyes：“请严格相信我提供的 Affine 矩阵，不要看内存排列！”
         nii_out.header.set_qform(affine, code=1)
         nii_out.header.set_sform(affine, code=1)
+
+        # 清除缩放因子，防止数据被错误缩放
         nii_out.header['scl_slope'] = 0.0
         nii_out.header['scl_inter'] = 0.0
 
         nib.save(nii_out, output_path)
 
-        if hasattr(nii_out, 'uncache'): nii_out.uncache()
+        if hasattr(nii_out, 'uncache'):
+            nii_out.uncache()
         del nii_out, readonly_mm
 
+        # Windows 环境下强制多次垃圾回收，等待底层文件句柄释放
         for _ in range(3):
             gc.collect()
             time.sleep(0.1)
@@ -111,7 +212,7 @@ class RabbitFunctionalProcessor:
             try:
                 os.remove(temp_raw)
             except PermissionError:
-                self.logger.warning(f"  ⚠️ 临时文件仍被占用: {os.path.basename(temp_raw)}")
+                self.logger.warning(f"  ⚠️ 临时文件仍被系统占用: {os.path.basename(temp_raw)}")
             except Exception as e:
                 self.logger.warning(f"  ⚠️ 删除临时文件失败: {e}")
 
@@ -119,33 +220,297 @@ class RabbitFunctionalProcessor:
     # 核心处理步骤
     # ==========================================
 
-    def standardize_orientation_stream(self, bold_path: str, t1w_path: str, output_path: str) -> str:
+    # def standardize_orientation_stream(self, bold_path: str, t1w_path: str, output_path: str) -> str:
+    #     """步骤 1: 空间方向编码统一 (严格数学闭环版)"""
+    #     self.logger.info(f"[1/8] 统一方向编码 (流式): {bold_path} -> T1w 标准")
+    #
+    #     t1w_axcodes = self._get_axcodes(t1w_path)
+    #     bold_nii = nib.load(bold_path)
+    #     bold_axcodes = self._get_axcodes(bold_nii)
+    #     bold_shape = bold_nii.shape
+    #
+    #     # 使用 get_best_affine 确保获取最可靠的物理仿射矩阵
+    #     bold_affine = bold_nii.header.get_best_affine().copy()
+    #     bold_header = bold_nii.header.copy()
+    #
+    #     if bold_axcodes == t1w_axcodes:
+    #         self.logger.info("  方向已一致，直接复制文件")
+    #         self._close_nibabel_file(bold_nii)
+    #         shutil.copy(bold_path, output_path)
+    #         return output_path
+    #
+    #     self.logger.info(f"  检测到方向不一致: BOLD {bold_axcodes} vs T1w {t1w_axcodes}")
+    #     start_ornt = orientations.axcodes2ornt(bold_axcodes)
+    #     end_ornt = orientations.axcodes2ornt(t1w_axcodes)
+    #
+    #     # 生成变换矩阵 (从 start 指向 end)
+    #     transform = orientations.ornt_transform(start_ornt, end_ornt)
+    #
+    #     spatial_shape = bold_shape[:3]
+    #     new_spatial_shape = tuple(spatial_shape[int(transform[i, 0])] for i in range(3))
+    #
+    #     # ✅ 核心修复 1：必须传入原始的 spatial_shape！
+    #     # 如果传入 new_spatial_shape，平移补偿量会算错，导致图像的物理原点 (Origin) 飞出视野。
+    #     new_affine = orientations.inv_ornt_aff(transform, spatial_shape) @ bold_affine
+    #
+    #     n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
+    #     out_shape = new_spatial_shape + (n_timepoints,) if n_timepoints > 1 else new_spatial_shape
+    #
+    #     mm, temp_raw = self._create_memmap(output_path, out_shape)
+    #     dataobj = bold_nii.dataobj
+    #
+    #     try:
+    #         for t in range(n_timepoints):
+    #             vol = np.asarray(dataobj[:, :, :, t] if n_timepoints > 1 else dataobj).astype(np.float32)
+    #             # 强制 C-contiguous，防止 MemMap 写入时内存错乱
+    #             reoriented_vol = np.ascontiguousarray(orientations.apply_orientation(vol, transform))
+    #             if n_timepoints > 1:
+    #                 mm[:, :, :, t] = reoriented_vol
+    #             else:
+    #                 mm[:] = reoriented_vol
+    #             del vol, reoriented_vol
+    #             if t % 50 == 0:
+    #                 mm.flush()
+    #                 gc.collect()
+    #         mm.flush()
+    #     finally:
+    #         del mm
+    #         gc.collect()
+    #         self._close_nibabel_file(bold_nii)
+    #
+    #     # _save_from_memmap 内部会彻底重建 Header 并同步真实的 pixdim 与时间维
+    #     self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, bold_header)
+    #     self.logger.info(f"  ✅ 方向统一完成，新方向: {t1w_axcodes}")
+    #     return output_path
+
+    # def standardize_orientation_stream(self, bold_path: str, t1w_path: str, output_path: str) -> str:
+    #     """
+    #     步骤 1: 空间方向编码统一 (NumPy [0, 2, 1] 轴变换测试版)
+    #     ✅ 核心：对前 3 个空间维度应用 [0, 2, 1] 转置 (Y和Z互换)，并同步重排物理元数据
+    #     """
+    #     self.logger.info(f"[1/8] 统一方向编码 (NumPy [0,2,1] 测试): {bold_path}")
+    #
+    #     # 1. 读取原始数据与空间元数据
+    #     nii = nib.load(bold_path)
+    #     data = np.asanyarray(nii.dataobj).astype(np.float32)
+    #
+    #     original_origin = list(nii.header.get_best_affine()[:3, 3])
+    #     original_spacing = list(nii.header.get_zooms()[:3])
+    #     original_direction = self._get_direction_3x3_from_nibabel(nii)
+    #
+    #     # 尝试获取 TR (用于 4D 数据的第 4 维 spacing)
+    #     zooms = nii.header.get_zooms()
+    #     tr = float(zooms[3]) if len(zooms) >= 4 and zooms[3] > 0 else 1.0
+    #
+    #     self._close_nibabel_file(nii)
+    #
+    #     # 2. NumPy 轴变换
+    #     self.logger.info(f"  🔄 原始形状: {data.shape}")
+    #     if data.ndim == 4:
+    #         # 4D 数据：前 3 维应用 [0, 2, 1]，第 4 维 (时间) 保持不变
+    #         axes = [0, 2, 1, 3]
+    #         data_transposed = np.transpose(data, axes=axes)
+    #         self.logger.info(f"  🔄 应用 4D 轴变换: {axes} (空间维 [0,2,1])")
+    #     elif data.ndim == 3:
+    #         axes = [0, 2, 1]
+    #         data_transposed = np.transpose(data, axes=axes)
+    #         self.logger.info(f"  🔄 应用 3D 轴变换: {axes}")
+    #     else:
+    #         raise ValueError(f"不支持的数据维度: {data.ndim}")
+    #
+    #     self.logger.info(f"  🔄 变换后形状: {data_transposed.shape}")
+    #
+    #     # 3. ✅ 核心：同步重排物理元数据 (Origin, Spacing, Direction)
+    #     # 因为新轴 0 = 旧轴 0, 新轴 1 = 旧轴 2, 新轴 2 = 旧轴 1
+    #     new_spacing = [original_spacing[0], original_spacing[2], original_spacing[1]]
+    #     new_origin = [original_origin[0], original_origin[2], original_origin[1]]
+    #
+    #     # Direction 矩阵的列向量代表 X, Y, Z 轴的方向，也需要跟着换
+    #     new_direction = np.zeros((3, 3))
+    #     new_direction[:, 0] = original_direction[:, 0]  # 新 X 轴方向 = 旧 X 轴方向
+    #     new_direction[:, 1] = original_direction[:, 2]  # 新 Y 轴方向 = 旧 Z 轴方向
+    #     new_direction[:, 2] = original_direction[:, 1]  # 新 Z 轴方向 = 旧 Y 轴方向
+    #
+    #     if data.ndim == 4:
+    #         # 补充第 4 维元数据以通过 ANTs 的维度校验
+    #         origin_4d = new_origin + [0.0]
+    #         spacing_4d = new_spacing + [tr]
+    #         direction_4d = np.eye(4)
+    #         direction_4d[:3, :3] = new_direction
+    #     else:
+    #         origin_4d = new_origin
+    #         spacing_4d = new_spacing
+    #         direction_4d = new_direction
+    #
+    #     # 4. 由 ANTs 重新组织并保存
+    #     self.logger.info("  📦 正在由 ANTs 重新组织并保存...")
+    #     data_transposed = np.ascontiguousarray(data_transposed)
+    #
+    #     ants_img = ants.from_numpy(
+    #         data_transposed,
+    #         origin=origin_4d,
+    #         spacing=spacing_4d,
+    #         direction=direction_4d
+    #     )
+    #
+    #     ants.image_write(ants_img, output_path)
+    #
+    #     # 5. 清理内存
+    #     del data, data_transposed
+    #     self._cleanup_ants_image(ants_img)
+    #     gc.collect()
+    #
+    #     self.logger.info(f"  ✅ NumPy [0,2,1] 轴变换测试完成，已保存至: {output_path}")
+    #     return output_path
+
+    # def standardize_orientation_stream(self, bold_path: str, t1w_path: str, output_path: str,
+    #                                    axes: Tuple[int, ...] = (1, 2, 0),
+    #                                    flip_z: bool = True) -> str:
+    #     """
+    #     步骤 1: 空间方向编码统一 (基于 48 方向盲搜标定的最终量产版)
+    #     ✅ 修复：移除了错误的 4D axes 转换，直接对 3D 帧应用 3D axes
+    #     """
+    #     self.logger.info(f"[1/8] 统一方向编码 (流式): {bold_path} -> T1w 标准")
+    #     self.logger.info(f"  🎯 应用盲搜标定参数: axes={axes}, flip_z={flip_z}")
+    #
+    #     bold_nii = nib.load(bold_path)
+    #     bold_shape = bold_nii.shape
+    #     bold_header = bold_nii.header.copy()
+    #     bold_old_spacing = bold_header.get_zooms()[:3]
+    #     bold_origin = bold_nii.affine[:3, 3].copy()
+    #
+    #     # 1. 获取 T1w 的完美方向矩阵 (彻底抛弃 BOLD 损坏的 Affine)
+    #     t1w_nii = nib.load(t1w_path)
+    #     t1w_affine = t1w_nii.affine.copy()
+    #     self._close_nibabel_file(t1w_nii)
+    #
+    #     # 提取 T1w 的纯方向矩阵 (Direction, 归一化)
+    #     t1w_dir = t1w_affine[:3, :3] / np.sqrt(np.sum(t1w_affine[:3, :3] ** 2, axis=0))
+    #
+    #     # 2. 计算 BOLD 转置后的新 Spacing
+    #     bold_new_spacing = np.array([bold_old_spacing[axes[0]],
+    #                                  bold_old_spacing[axes[1]],
+    #                                  bold_old_spacing[axes[2]]])
+    #
+    #     # 3. 构建全新的 Affine 矩阵
+    #     new_3x3 = t1w_dir * bold_new_spacing
+    #     new_affine = np.eye(4)
+    #     new_affine[:3, :3] = new_3x3
+    #     new_affine[:3, 3] = bold_origin
+    #
+    #     # 4. 计算新的空间 Shape
+    #     spatial_shape = bold_shape[:3]
+    #     new_spatial_shape = tuple(spatial_shape[i] for i in axes)
+    #     n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
+    #     out_shape = new_spatial_shape + (n_timepoints,) if n_timepoints > 1 else new_spatial_shape
+    #
+    #     self.logger.info(f"  🔄 空间 Shape 变换: {spatial_shape} -> {new_spatial_shape}")
+    #
+    #     # 5. 流式处理：逐帧转置 + 翻转
+    #     mm, temp_raw = self._create_memmap(output_path, out_shape)
+    #     dataobj = bold_nii.dataobj
+    #
+    #     try:
+    #         for t in range(n_timepoints):
+    #             # ✅ 注意：这里提取出来的 vol 已经是 3D 的了！
+    #             vol = np.asarray(dataobj[:, :, :, t] if n_timepoints > 1 else dataobj).astype(np.float32)
+    #
+    #             # ✅ 核心修复：直接使用 3D 的 axes 进行转置
+    #             vol = np.transpose(vol, axes)
+    #
+    #             # 核心动作 2: Z 轴翻转 (axis=2 对应新的 Z 轴)
+    #             if flip_z:
+    #                 vol = np.flip(vol, axis=2)
+    #
+    #             # 强制 C-contiguous，防止 MemMap 写入时内存错乱
+    #             vol = np.ascontiguousarray(vol)
+    #
+    #             if n_timepoints > 1:
+    #                 mm[:, :, :, t] = vol
+    #             else:
+    #                 mm[:] = vol
+    #
+    #             del vol
+    #             if t % 50 == 0:
+    #                 mm.flush()
+    #                 gc.collect()
+    #         mm.flush()
+    #     finally:
+    #         del mm
+    #         gc.collect()
+    #         self._close_nibabel_file(bold_nii)
+    #
+    #     # 6. 重建干净的 Header 并保存
+    #     new_header = nib.Nifti1Header()
+    #     new_header.set_data_dtype(np.float32)
+    #
+    #     if n_timepoints > 1:
+    #         new_header['dim'][0] = 4
+    #         new_header['dim'][4] = n_timepoints
+    #         if len(bold_header.get_zooms()) >= 4:
+    #             new_header['pixdim'][4] = bold_header.get_zooms()[3]
+    #     else:
+    #         new_header['dim'][0] = 3
+    #
+    #     new_header['dim'][1:4] = new_spatial_shape
+    #     new_header['pixdim'][1:4] = bold_new_spacing
+    #
+    #     self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, new_header)
+    #     self.logger.info(f"  ✅ 方向统一完成，已严格对齐 T1w 物理空间")
+    #     return output_path
+
+    def standardize_orientation_stream(self, bold_path: str, t1w_path: str, output_path: str,
+                                       flip_x: bool = False, flip_y: bool = False, flip_z: bool = False) -> str:
+        """
+        步骤 1: 空间方向编码统一 (绝对正交重建版)
+        ✅ 核心：放弃转置 (axes=0,1,2)，克隆 T1w 方向矩阵，严格同步 Flip 与 Origin 平移
+        """
         self.logger.info(f"[1/8] 统一方向编码 (流式): {bold_path} -> T1w 标准")
-        t1w_axcodes = self._get_axcodes(t1w_path)
+        self.logger.info(f"  🎯 应用翻转参数: flip_x={flip_x}, flip_y={flip_y}, flip_z={flip_z}")
+
         bold_nii = nib.load(bold_path)
-        bold_axcodes = self._get_axcodes(bold_nii)
         bold_shape = bold_nii.shape
-        bold_affine = bold_nii.affine.copy()
         bold_header = bold_nii.header.copy()
+        bold_spacing = np.array(bold_header.get_zooms()[:3])
 
-        if bold_axcodes == t1w_axcodes:
-            self.logger.info("  方向已一致，直接复制文件")
-            self._close_nibabel_file(bold_nii)
-            shutil.copy(bold_path, output_path)
-            return output_path
+        # 1. 获取 T1w 的完美方向矩阵 (彻底抛弃 BOLD 损坏的 Affine)
+        t1w_nii = nib.load(t1w_path)
+        t1w_affine = t1w_nii.affine.copy()
+        self._close_nibabel_file(t1w_nii)
 
-        self.logger.info(f"  检测到方向不一致: BOLD {bold_axcodes} vs T1w {t1w_axcodes}")
-        start_ornt = orientations.axcodes2ornt(bold_axcodes)
-        end_ornt = orientations.axcodes2ornt(t1w_axcodes)
-        transform = orientations.ornt_transform(start_ornt, end_ornt)
+        # 提取 T1w 的纯方向矩阵 (Direction, 归一化，列向量模长为 1)
+        t1w_dir = t1w_affine[:3, :3] / np.sqrt(np.sum(t1w_affine[:3, :3] ** 2, axis=0))
+
+        # 2. 构建全新的 3x3 矩阵 (T1w 的方向 * BOLD 的 Spacing)
+        new_3x3 = t1w_dir * bold_spacing
+
+        # ✅ 核心数学：如果 Flip 数据，必须同步翻转 Direction 列向量！
+        if flip_x: new_3x3[:, 0] = -new_3x3[:, 0]
+        if flip_y: new_3x3[:, 1] = -new_3x3[:, 1]
+        if flip_z: new_3x3[:, 2] = -new_3x3[:, 2]
+
+        # 3. 计算新的 Origin (物理原点)
+        # 当我们在 NumPy 中 flip 数据时，数据的起点变了，Origin 必须沿着该轴平移 (shape-1)*spacing
+        t1w_origin = t1w_affine[:3, 3].copy()
+        new_origin = t1w_origin.copy()
 
         spatial_shape = bold_shape[:3]
-        new_spatial_shape = tuple(spatial_shape[int(transform[i, 0])] for i in range(3))
-        #new_affine = orientations.inv_ornt_aff(transform, spatial_shape) @ bold_affine
-        new_affine = bold_affine @ orientations.inv_ornt_aff(transform, spatial_shape)
+        shift_voxels = np.zeros(3)
+        if flip_x: shift_voxels[0] = spatial_shape[0] - 1
+        if flip_y: shift_voxels[1] = spatial_shape[1] - 1
+        if flip_z: shift_voxels[2] = spatial_shape[2] - 1
 
+        # Origin 平移公式: New_Origin = Old_Origin + Direction_Matrix @ Shift_Voxels
+        new_origin += new_3x3 @ shift_voxels
+
+        # 组装最终 Affine
+        new_affine = np.eye(4)
+        new_affine[:3, :3] = new_3x3
+        new_affine[:3, 3] = new_origin
+
+        # 4. 流式处理：逐帧 Flip (无 Transpose)
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
-        out_shape = new_spatial_shape + (n_timepoints,) if n_timepoints > 1 else new_spatial_shape
+        out_shape = spatial_shape + (n_timepoints,) if n_timepoints > 1 else spatial_shape
 
         mm, temp_raw = self._create_memmap(output_path, out_shape)
         dataobj = bold_nii.dataobj
@@ -153,12 +518,19 @@ class RabbitFunctionalProcessor:
         try:
             for t in range(n_timepoints):
                 vol = np.asarray(dataobj[:, :, :, t] if n_timepoints > 1 else dataobj).astype(np.float32)
-                reoriented_vol = np.ascontiguousarray(orientations.apply_orientation(vol, transform))
+
+                # ✅ 仅执行 Flip，不执行 Transpose (因为内存排列已经是完美的 XYZ)
+                if flip_x: vol = np.flip(vol, axis=0)
+                if flip_y: vol = np.flip(vol, axis=1)
+                if flip_z: vol = np.flip(vol, axis=2)
+
+                vol = np.ascontiguousarray(vol)
+
                 if n_timepoints > 1:
-                    mm[:, :, :, t] = reoriented_vol
+                    mm[:, :, :, t] = vol
                 else:
-                    mm[:] = reoriented_vol
-                del vol, reoriented_vol
+                    mm[:] = vol
+                del vol
                 if t % 50 == 0: mm.flush(); gc.collect()
             mm.flush()
         finally:
@@ -166,113 +538,297 @@ class RabbitFunctionalProcessor:
             gc.collect();
             self._close_nibabel_file(bold_nii)
 
-        # ✅ 仅传递旧 header 用于保留 TR，_save_from_memmap 会彻底重建空间 Header
-        self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, bold_header)
-        self.logger.info(f"  ✅ 方向统一完成，新方向: {t1w_axcodes}")
+        # 5. 重建干净的 Header 并保存
+        new_header = nib.Nifti1Header()
+        new_header.set_data_dtype(np.float32)
+        if n_timepoints > 1:
+            new_header['dim'][0] = 4
+            new_header['dim'][4] = n_timepoints
+            if len(bold_header.get_zooms()) >= 4:
+                new_header['pixdim'][4] = bold_header.get_zooms()[3]
+        else:
+            new_header['dim'][0] = 3
+        new_header['dim'][1:4] = spatial_shape
+        new_header['pixdim'][1:4] = bold_spacing
+
+        self._save_from_memmap(temp_raw, output_path, out_shape, new_affine, new_header)
+        self.logger.info(f"  ✅ 方向统一完成，已严格克隆 T1w 物理空间")
         return output_path
 
+    def generate_orientation_variants(self, bold_path: str, t1w_path: str, output_dir: str):
+        """
+        生成 8 个方向变体，用于肉眼标定正确的 Flip 组合
+        """
+        self.logger.info(f"🔍 启动 8 方向枚举测试器...")
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. 读取 BOLD 第一帧 (为了速度，只测一帧)
+        bold_nii = nib.load(bold_path)
+        vol = np.asarray(bold_nii.dataobj[:, :, :, 0]).astype(np.float32)
+        self._close_nibabel_file(bold_nii)
+
+        # 2. 执行核心转置 [2, 0, 1] (解决切面错位)
+        vol_transposed = np.transpose(vol, [2, 0, 1])
+
+        # 3. 获取 T1w 的标准 3x3 方向矩阵 (彻底抛弃 BOLD 错误的 Affine)
+        t1w_nii = nib.load(t1w_path)
+        t1w_affine = t1w_nii.affine.copy()
+        t1w_dir_scale = t1w_affine[:3, :3]  # 包含方向和 Spacing
+        self._close_nibabel_file(t1w_nii)
+
+        # 构建一个纯净的、以原点为中心的测试 AffiPIPEne
+        test_affine = np.eye(4)
+        test_affine[:3, :3] = t1w_dir_scale
+        test_affine[:3, 3] = [0.0, 0.0, 0.0]  # 强制原点为 0，方便对比
+
+        # 4. 枚举 8 种 Flip 组合 (000 到 111)
+        self.logger.info("  📦 正在生成 8 个测试文件，请在 ITK-SNAP 中查看...")
+        for i in range(8):
+            flip_x = bool(i & 4)
+            flip_y = bool(i & 2)
+            flip_z = bool(i & 1)
+
+            vol_test = vol_transposed.copy()
+            if flip_x: vol_test = np.flip(vol_test, axis=0)
+            if flip_y: vol_test = np.flip(vol_test, axis=1)
+            if flip_z: vol_test = np.flip(vol_test, axis=2)
+
+            # 确保 C-contiguous
+            vol_test = np.ascontiguousarray(vol_test)
+
+            # 保存
+            out_path = output_dir / f"variant_{i}_flip_{int(flip_x)}{int(flip_y)}{int(flip_z)}.nii.gz"
+            test_nii = nib.Nifti1Image(vol_test, test_affine)
+            test_nii.header.set_qform(test_affine, code=1)
+            test_nii.header.set_sform(test_affine, code=1)
+            nib.save(test_nii, str(out_path))
+            self.logger.info(f"    ✅ 生成: {out_path.name}")
+
+        self.logger.info("🎉 测试文件生成完毕！请打开 output_dir 查看。")
+        self.logger.info("💡 找到脑组织朝向完美（无旋转、无左右镜像）的文件后，记下它的 flip 编号 (如 101)，然后告诉我！")
+
+    # def apply_mask_stream(self, bold_path: str, mask_path: str, output_path: str) -> str:
+    #     """步骤 2: 掩膜配对 (流式相乘，基于物理质心完美对齐)"""
+    #     self.logger.info(f"[2/8] 应用脑掩膜 (流式，物理质心对齐)")
+    #
+    #     bold_nii = nib.load(bold_path)
+    #     bold_shape = bold_nii.shape
+    #     bold_affine = bold_nii.affine.copy()
+    #     bold_header = bold_nii.header.copy()
+    #     spatial_shape = bold_shape[:3]
+    #
+    #     mask_nii = nib.load(mask_path)
+    #     mask_affine = mask_nii.affine.copy()
+    #     mask_header = mask_nii.header.copy()
+    #     mask_shape = mask_nii.shape[:3]
+    #
+    #     # ✅ 核心修复 1：精确计算物理质心 (Physical Center)
+    #     # 公式: Center_Phys = Affine @ Center_Voxel
+    #     bold_center_voxel = np.array([(s - 1) / 2.0 for s in spatial_shape] + [1.0])
+    #     bold_center_phys = bold_affine @ bold_center_voxel
+    #
+    #     mask_center_voxel = np.array([(s - 1) / 2.0 for s in mask_shape] + [1.0])
+    #     mask_center_phys = mask_affine @ mask_center_voxel
+    #
+    #     self.logger.info(f"  📍 BOLD 物理质心: {bold_center_phys[:3].round(2)} mm")
+    #     self.logger.info(f"  📍 Mask 原始物理质心: {mask_center_phys[:3].round(2)} mm")
+    #
+    #     # 计算平移向量 (Translation)
+    #     translation = bold_center_phys[:3] - mask_center_phys[:3]
+    #     self.logger.info(f"  🔄 计算平移向量: {translation.round(2)} mm")
+    #
+    #     # ✅ 核心修复 2：仅修正 Origin，绝对保留 Direction 和 Spacing！
+    #     corrected_mask_affine = mask_affine.copy()
+    #     corrected_mask_affine[:3, 3] += translation
+    #
+    #     corrected_center_phys = corrected_mask_affine @ mask_center_voxel
+    #     self.logger.info(f"  📍 Mask 修正后物理质心: {corrected_center_phys[:3].round(2)} mm")
+    #
+    #     # 保存修正后的 Mask 为临时文件 (让 ANTs 正确解析仿射矩阵)
+    #     temp_mask_path = output_path.replace('.nii.gz', '_temp_mask_aligned.nii.gz')
+    #     if temp_mask_path == output_path: temp_mask_path += '.temp.nii.gz'
+    #
+    #     # 使用 > 0 兼容未二值化的掩膜，并转为 uint8 节省空间
+    #     mask_data_np = np.asanyarray(mask_nii.dataobj) > 0
+    #     corrected_mask_nii = nib.Nifti1Image(mask_data_np.astype(np.uint8), corrected_mask_affine, header=mask_header)
+    #     nib.save(corrected_mask_nii, temp_mask_path)
+    #     self._close_nibabel_file(mask_nii)
+    #     del mask_data_np, corrected_mask_nii
+    #
+    #     # 构建 BOLD 的 3D Target Reference (避免 4D OOM)
+    #     temp_ref_path = output_path.replace('.nii.gz', '_temp_ref.nii.gz')
+    #     if temp_ref_path == output_path: temp_ref_path += '.temp.nii.gz'
+    #
+    #     dummy_data = np.ones(spatial_shape, dtype=np.uint8)
+    #
+    #     # ✅ 重建干净的 3D Header，确保 Spacing 与 Affine 绝对一致
+    #     ref_header = nib.Nifti1Header()
+    #     ref_header.set_data_dtype(np.uint8)
+    #     ref_header['dim'][0] = 3
+    #     ref_header['dim'][1:4] = spatial_shape
+    #     zooms = np.sqrt(np.sum(bold_affine[:3, :3] ** 2, axis=0))
+    #     ref_header['pixdim'][1:4] = zooms
+    #
+    #     temp_ref_nii = nib.Nifti1Image(dummy_data, bold_affine, header=ref_header)
+    #     temp_ref_nii.header.set_qform(bold_affine, code=1)
+    #     temp_ref_nii.header.set_sform(bold_affine, code=1)
+    #
+    #     nib.save(temp_ref_nii, temp_ref_path)
+    #     del dummy_data, temp_ref_nii
+    #
+    #     # 使用 ANTs 读取并重采样 (此时物理空间已完美重合，Direction 符号正确)
+    #     bold_ref_ants = ants.image_read(temp_ref_path)
+    #     mask_img_ants = ants.image_read(temp_mask_path)
+    #
+    #     resampled_mask_img = ants.resample_image_to_target(
+    #         mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
+    #     )
+    #
+    #     mask_data = resampled_mask_img.numpy() > 0
+    #
+    #     self._cleanup_ants_image(resampled_mask_img)
+    #     self._cleanup_ants_image(bold_ref_ants)
+    #     self._cleanup_ants_image(mask_img_ants)
+    #
+    #     # 清理临时文件
+    #     for p in [temp_mask_path, temp_ref_path]:
+    #         if os.path.exists(p):
+    #             try:
+    #                 os.remove(p)
+    #             except:
+    #                 pass
+    #
+    #     # 诊断日志
+    #     mask_voxel_count = np.sum(mask_data)
+    #     total_voxels = mask_data.size
+    #     mask_ratio = mask_voxel_count / total_voxels
+    #     self.logger.info(f"  📊 Mask 脑组织覆盖率: {mask_ratio * 100:.2f}% (体素数: {mask_voxel_count}/{total_voxels})")
+    #
+    #     if mask_voxel_count == 0:
+    #         self.logger.error("  ❌ 严重错误: 重采样后的 Mask 依然全为 0！")
+    #         raise ValueError("Mask 重采样后全为 0，空间严重错位")
+    #
+    #     # 流式应用 Mask 到 4D BOLD
+    #     n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
+    #     mm, temp_raw = self._create_memmap(output_path, bold_shape)
+    #     dataobj = bold_nii.dataobj
+    #
+    #     try:
+    #         for t in range(n_timepoints):
+    #             vol = np.asarray(dataobj[:, :, :, t] if n_timepoints > 1 else dataobj).astype(np.float32)
+    #             vol[~mask_data] = 0.0
+    #             if n_timepoints > 1:
+    #                 mm[:, :, :, t] = vol
+    #             else:
+    #                 mm[:] = vol
+    #             del vol
+    #             if t % 50 == 0: mm.flush(); gc.collect()
+    #         mm.flush()
+    #     finally:
+    #         del mm;
+    #         gc.collect();
+    #         self._close_nibabel_file(bold_nii)
+    #
+    #     self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
+    #     self.logger.info("  ✅ 掩膜应用完成")
+    #     return output_path
+
     def apply_mask_stream(self, bold_path: str, mask_path: str, output_path: str) -> str:
-        """步骤 2: 掩膜配对 (流式相乘，基于物理质心完美对齐)"""
-        self.logger.info(f"[2/8] 应用脑掩膜 (流式，物理质心对齐)")
+        """步骤 2: 掩膜配对 (流式，强制几何中心与方向绝对对齐)"""
+        self.logger.info(f"[2/8] 应用脑掩膜 (流式，强制几何中心对齐)")
 
         bold_nii = nib.load(bold_path)
         bold_shape = bold_nii.shape
-        bold_affine = bold_nii.affine.copy()
         bold_header = bold_nii.header.copy()
         spatial_shape = bold_shape[:3]
 
+        # 1. 提取 BOLD 当前的 Direction 和 Spacing (假设步骤1已克隆T1w的Direction)
+        bold_affine = bold_nii.affine.copy()
+        bold_spacing = np.array(bold_header.get_zooms()[:3])
+        bold_dir = bold_affine[:3, :3] / bold_spacing  # 归一化获取纯 Direction 矩阵
+
+        # 2. 读取 Mask 数据
         mask_nii = nib.load(mask_path)
-        mask_affine = mask_nii.affine.copy()
-        mask_header = mask_nii.header.copy()
         mask_shape = mask_nii.shape[:3]
+        mask_header = mask_nii.header.copy()
+        mask_spacing = np.array(mask_header.get_zooms()[:3])
+        mask_data_np = np.asanyarray(mask_nii.dataobj) > 0
+        self._close_nibabel_file(mask_nii)
 
-        # ✅ 核心修复 1：精确计算物理质心 (Physical Center)
-        # 公式: Center_Phys = Affine @ Center_Voxel
-        bold_center_voxel = np.array([(s - 1) / 2.0 for s in spatial_shape] + [1.0])
-        bold_center_phys = bold_affine @ bold_center_voxel
+        # 3. 🚀 核心：构造“理想 Affine” (彻底无视原始文件中错误的 Origin 和旋转)
+        # 策略：将 BOLD 和 Mask 的物理中心都强制对齐到 (0, 0, 0)，且 Direction 强制一致
 
-        mask_center_voxel = np.array([(s - 1) / 2.0 for s in mask_shape] + [1.0])
-        mask_center_phys = mask_affine @ mask_center_voxel
+        # BOLD 的理想 Affine
+        bold_center_vox = np.array([(s - 1) / 2.0 for s in spatial_shape])
+        # 公式: 物理中心 = Origin + (Direction * Spacing) @ 中心体素 = 0
+        # 推导: Origin = - (Direction * Spacing) @ 中心体素
+        bold_ideal_origin = - (bold_dir * bold_spacing) @ bold_center_vox
+        bold_ideal_affine = np.eye(4)
+        bold_ideal_affine[:3, :3] = bold_dir * bold_spacing
+        bold_ideal_affine[:3, 3] = bold_ideal_origin
 
-        self.logger.info(f"  📍 BOLD 物理质心: {bold_center_phys[:3].round(2)} mm")
-        self.logger.info(f"  📍 Mask 原始物理质心: {mask_center_phys[:3].round(2)} mm")
+        # Mask 的理想 Affine (Direction 强制与 BOLD 一致，彻底消除旋转！)
+        mask_center_vox = np.array([(s - 1) / 2.0 for s in mask_shape])
+        mask_ideal_origin = - (bold_dir * mask_spacing) @ mask_center_vox
+        mask_ideal_affine = np.eye(4)
+        mask_ideal_affine[:3, :3] = bold_dir * mask_spacing  # 强制使用 BOLD 的 Direction
+        mask_ideal_affine[:3, 3] = mask_ideal_origin
 
-        # 计算平移向量 (Translation)
-        translation = bold_center_phys[:3] - mask_center_phys[:3]
-        self.logger.info(f"  🔄 计算平移向量: {translation.round(2)} mm")
+        self.logger.info(f"  🎯 强制 BOLD 物理中心至 (0,0,0)，Origin: {bold_ideal_origin.round(2)}")
+        self.logger.info(f"  🎯 强制 Mask 物理中心至 (0,0,0)，Origin: {mask_ideal_origin.round(2)}")
+        self.logger.info(f"  🔄 强制 Mask Direction 与 BOLD 一致 (消除旋转)")
 
-        # ✅ 核心修复 2：仅修正 Origin，绝对保留 Direction 和 Spacing！
-        corrected_mask_affine = mask_affine.copy()
-        corrected_mask_affine[:3, 3] += translation
-
-        corrected_center_phys = corrected_mask_affine @ mask_center_voxel
-        self.logger.info(f"  📍 Mask 修正后物理质心: {corrected_center_phys[:3].round(2)} mm")
-
-        # 保存修正后的 Mask 为临时文件 (让 ANTs 正确解析仿射矩阵)
-        temp_mask_path = output_path.replace('.nii.gz', '_temp_mask_aligned.nii.gz')
+        # 4. 保存为临时文件供 ANTs 读取
+        temp_bold_path = output_path.replace('.nii.gz', '_temp_bold_ideal.nii.gz')
+        temp_mask_path = output_path.replace('.nii.gz', '_temp_mask_ideal.nii.gz')
+        if temp_bold_path == output_path: temp_bold_path += '.temp.nii.gz'
         if temp_mask_path == output_path: temp_mask_path += '.temp.nii.gz'
 
-        # 使用 > 0 兼容未二值化的掩膜，并转为 uint8 节省空间
-        mask_data_np = np.asanyarray(mask_nii.dataobj) > 0
-        corrected_mask_nii = nib.Nifti1Image(mask_data_np.astype(np.uint8), corrected_mask_affine, header=mask_header)
-        nib.save(corrected_mask_nii, temp_mask_path)
-        self._close_nibabel_file(mask_nii)
-        del mask_data_np, corrected_mask_nii
+        # 保存 BOLD 第一帧作为 Target
+        first_frame = np.asarray(bold_nii.dataobj[:, :, :, 0] if len(bold_shape) == 4 else bold_nii.dataobj).astype(
+            np.uint8)
+        temp_bold_nii = nib.Nifti1Image(first_frame, bold_ideal_affine)
+        temp_bold_nii.header.set_qform(bold_ideal_affine, code=1)
+        temp_bold_nii.header.set_sform(bold_ideal_affine, code=1)
+        nib.save(temp_bold_nii, temp_bold_path)
+        del first_frame, temp_bold_nii
 
-        # 构建 BOLD 的 3D Target Reference (避免 4D OOM)
-        temp_ref_path = output_path.replace('.nii.gz', '_temp_ref.nii.gz')
-        if temp_ref_path == output_path: temp_ref_path += '.temp.nii.gz'
+        # 保存 Mask
+        temp_mask_nii = nib.Nifti1Image(mask_data_np.astype(np.uint8), mask_ideal_affine)
+        temp_mask_nii.header.set_qform(mask_ideal_affine, code=1)
+        temp_mask_nii.header.set_sform(mask_ideal_affine, code=1)
+        nib.save(temp_mask_nii, temp_mask_path)
+        del mask_data_np, temp_mask_nii
 
-        dummy_data = np.ones(spatial_shape, dtype=np.uint8)
-
-        # ✅ 重建干净的 3D Header，确保 Spacing 与 Affine 绝对一致
-        ref_header = nib.Nifti1Header()
-        ref_header.set_data_dtype(np.uint8)
-        ref_header['dim'][0] = 3
-        ref_header['dim'][1:4] = spatial_shape
-        zooms = np.sqrt(np.sum(bold_affine[:3, :3] ** 2, axis=0))
-        ref_header['pixdim'][1:4] = zooms
-
-        temp_ref_nii = nib.Nifti1Image(dummy_data, bold_affine, header=ref_header)
-        temp_ref_nii.header.set_qform(bold_affine, code=1)
-        temp_ref_nii.header.set_sform(bold_affine, code=1)
-
-        nib.save(temp_ref_nii, temp_ref_path)
-        del dummy_data, temp_ref_nii
-
-        # 使用 ANTs 读取并重采样 (此时物理空间已完美重合，Direction 符号正确)
-        bold_ref_ants = ants.image_read(temp_ref_path)
+        # 5. ANTs 重采样 (此时两者的物理中心和方向完美重合)
+        bold_ref_ants = ants.image_read(temp_bold_path)
         mask_img_ants = ants.image_read(temp_mask_path)
 
         resampled_mask_img = ants.resample_image_to_target(
             mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
         )
-
         mask_data = resampled_mask_img.numpy() > 0
 
         self._cleanup_ants_image(resampled_mask_img)
         self._cleanup_ants_image(bold_ref_ants)
         self._cleanup_ants_image(mask_img_ants)
 
-        # 清理临时文件
-        for p in [temp_mask_path, temp_ref_path]:
+        for p in [temp_bold_path, temp_mask_path]:
             if os.path.exists(p):
                 try:
                     os.remove(p)
                 except:
                     pass
 
-        # 诊断日志
+        # 诊断
         mask_voxel_count = np.sum(mask_data)
-        total_voxels = mask_data.size
-        mask_ratio = mask_voxel_count / total_voxels
-        self.logger.info(f"  📊 Mask 脑组织覆盖率: {mask_ratio * 100:.2f}% (体素数: {mask_voxel_count}/{total_voxels})")
-
+        self.logger.info(
+            f"  📊 Mask 脑组织覆盖率: {mask_voxel_count / mask_data.size * 100:.2f}% (体素数: {mask_voxel_count})")
         if mask_voxel_count == 0:
-            self.logger.error("  ❌ 严重错误: 重采样后的 Mask 依然全为 0！")
-            raise ValueError("Mask 重采样后全为 0，空间严重错位")
+            raise ValueError("Mask 重采样后全为 0")
 
-        # 流式应用 Mask 到 4D BOLD
+        # 6. 流式应用 Mask 到 4D BOLD
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
         mm, temp_raw = self._create_memmap(output_path, bold_shape)
         dataobj = bold_nii.dataobj
@@ -293,8 +849,11 @@ class RabbitFunctionalProcessor:
             gc.collect();
             self._close_nibabel_file(bold_nii)
 
-        self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
-        self.logger.info("  ✅ 掩膜应用完成")
+        # ✅ 核心：输出文件使用全新的 bold_ideal_affine！
+        # 这意味着从步骤 2 开始，BOLD 数据将处于一个极其干净、以大脑为中心的标准坐标系中。
+        # 后续的頭動矯正和配准将会因为初始位置极佳而瞬间收敛！
+        self._save_from_memmap(temp_raw, output_path, bold_shape, bold_ideal_affine, bold_header)
+        self.logger.info("  ✅ 掩膜应用完成，已重置物理坐标系")
         return output_path
 
     def motion_correction_stream(self, bold_path: str, output_path: str, ref_idx: int = -1) -> str:
@@ -600,6 +1159,7 @@ class RabbitFunctionalProcessor:
     def process_bold_pipeline(self, bold_path, t1w_path, mask_path, template_path,
                               t1_to_template_transforms, output_dir, tr=2.0, slice_order='ascending',
                               progress_callback=None):
+
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         self.logger.info("="*40 + "\n启动兔脑 fMRI BOLD 严格流式处理流水线\n" + "="*40)
