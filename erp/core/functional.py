@@ -767,6 +767,8 @@ class RabbitFunctionalProcessor:
         mask_affine = mask_nii.affine.copy()
         self._close_nibabel_file(mask_nii)
 
+
+
         # 4. 🚀 核心：使用 ANTs 进行刚性配准 (Mask -> BOLD)
         self.logger.info("  🔄 正在执行 Mask 到 BOLD 的刚性配准... ")
         bold_ref_ants = ants.image_read(temp_ref_path)
@@ -1163,11 +1165,11 @@ class RabbitFunctionalProcessor:
             def cb(pct, msg):
                 if progress_callback: progress_callback(pct, msg)
 
-
             cb(5, "步骤 1/8: 统一方向编码...")
             p_bold_reorient = str(output_dir / "01_bold_reoriented.nii.gz")
             self.standardize_orientation_stream(bold_path, t1w_path, p_bold_reorient)
             temp_files.append(p_bold_reorient); results["steps_completed"].append("orientation")
+
 
             cb(15, "步骤 2/8: 掩膜配对...")
             p_bold_masked = str(output_dir / "02_bold_masked.nii.gz")
