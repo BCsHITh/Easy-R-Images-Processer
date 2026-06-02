@@ -735,100 +735,95 @@ class RabbitFunctionalProcessor:
     #     return output_path
 
     def apply_mask_stream(self, bold_path: str, mask_path: str, output_path: str) -> str:
-        """步骤 2: 掩膜配对 (流式，强制几何中心与方向绝对对齐)"""
-        self.logger.info(f"[2/8] 应用脑掩膜 (流式，强制几何中心对齐)")
+        """步骤 2: 掩膜配对 (流式，ANTs 刚性配准修正版)
+        ✅ 修复：ants.from_numpy 参数类型错误 (origin/spacing 必须为 list)
+        ✅ 修复：废弃错误的手动 Affine 重建，保留 Step 1 空间坐标系
+        ✅ 增强：引入 ANTs 刚性配准，自动纠正残留的位移/旋转偏差
+        """
+        self.logger.info(f"[2/8] 应用脑掩膜 (流式，ANTs 刚性配准修正)")
 
+        # 1. 读取 BOLD 元数据 (用于最终保存，确保空间坐标系与 Step 1 一致)
         bold_nii = nib.load(bold_path)
         bold_shape = bold_nii.shape
+        bold_affine = bold_nii.affine.copy()  # ✅ 核心：直接使用原始 Affine，不再篡改
         bold_header = bold_nii.header.copy()
         spatial_shape = bold_shape[:3]
 
-        # 1. 提取 BOLD 当前的 Direction 和 Spacing (假设步骤1已克隆T1w的Direction)
-        bold_affine = bold_nii.affine.copy()
-        bold_spacing = np.array(bold_header.get_zooms()[:3])
-        bold_dir = bold_affine[:3, :3] / bold_spacing  # 归一化获取纯 Direction 矩阵
+        # 2. 准备 ANTs 参考图像 (仅读取第一帧，避免 4D OOM)
+        temp_ref_path = output_path.replace('.nii.gz', '_temp_bold_ref.nii.gz')
+        if temp_ref_path == output_path: temp_ref_path += '.temp.nii.gz'
 
-        # 2. 读取 Mask 数据
+        first_frame = np.asarray(bold_nii.dataobj[:, :, :, 0] if len(bold_shape) == 4 else bold_nii.dataobj).astype(
+            np.float32)
+        ref_nii = nib.Nifti1Image(first_frame, bold_affine)
+        ref_nii.header.set_qform(bold_affine, code=1)
+        ref_nii.header.set_sform(bold_affine, code=1)
+        nib.save(ref_nii, temp_ref_path)
+        del first_frame, ref_nii
+
+        # 3. 读取 Mask 数据
         mask_nii = nib.load(mask_path)
-        mask_shape = mask_nii.shape[:3]
-        mask_header = mask_nii.header.copy()
-        mask_spacing = np.array(mask_header.get_zooms()[:3])
         mask_data_np = np.asanyarray(mask_nii.dataobj) > 0
+        mask_affine = mask_nii.affine.copy()
         self._close_nibabel_file(mask_nii)
 
-        # 3. 🚀 核心：构造“理想 Affine” (彻底无视原始文件中错误的 Origin 和旋转)
-        # 策略：将 BOLD 和 Mask 的物理中心都强制对齐到 (0, 0, 0)，且 Direction 强制一致
+        # 4. 🚀 核心：使用 ANTs 进行刚性配准 (Mask -> BOLD)
+        self.logger.info("  🔄 正在执行 Mask 到 BOLD 的刚性配准... ")
+        bold_ref_ants = ants.image_read(temp_ref_path)
 
-        # BOLD 的理想 Affine
-        bold_center_vox = np.array([(s - 1) / 2.0 for s in spatial_shape])
-        # 公式: 物理中心 = Origin + (Direction * Spacing) @ 中心体素 = 0
-        # 推导: Origin = - (Direction * Spacing) @ 中心体素
-        bold_ideal_origin = - (bold_dir * bold_spacing) @ bold_center_vox
-        bold_ideal_affine = np.eye(4)
-        bold_ideal_affine[:3, :3] = bold_dir * bold_spacing
-        bold_ideal_affine[:3, 3] = bold_ideal_origin
-
-        # Mask 的理想 Affine (Direction 强制与 BOLD 一致，彻底消除旋转！)
-        mask_center_vox = np.array([(s - 1) / 2.0 for s in mask_shape])
-        mask_ideal_origin = - (bold_dir * mask_spacing) @ mask_center_vox
-        mask_ideal_affine = np.eye(4)
-        mask_ideal_affine[:3, :3] = bold_dir * mask_spacing  # 强制使用 BOLD 的 Direction
-        mask_ideal_affine[:3, 3] = mask_ideal_origin
-
-        self.logger.info(f"  🎯 强制 BOLD 物理中心至 (0,0,0)，Origin: {bold_ideal_origin.round(2)}")
-        self.logger.info(f"  🎯 强制 Mask 物理中心至 (0,0,0)，Origin: {mask_ideal_origin.round(2)}")
-        self.logger.info(f"  🔄 强制 Mask Direction 与 BOLD 一致 (消除旋转)")
-
-        # 4. 保存为临时文件供 ANTs 读取
-        temp_bold_path = output_path.replace('.nii.gz', '_temp_bold_ideal.nii.gz')
-        temp_mask_path = output_path.replace('.nii.gz', '_temp_mask_ideal.nii.gz')
-        if temp_bold_path == output_path: temp_bold_path += '.temp.nii.gz'
-        if temp_mask_path == output_path: temp_mask_path += '.temp.nii.gz'
-
-        # 保存 BOLD 第一帧作为 Target
-        first_frame = np.asarray(bold_nii.dataobj[:, :, :, 0] if len(bold_shape) == 4 else bold_nii.dataobj).astype(
-            np.uint8)
-        temp_bold_nii = nib.Nifti1Image(first_frame, bold_ideal_affine)
-        temp_bold_nii.header.set_qform(bold_ideal_affine, code=1)
-        temp_bold_nii.header.set_sform(bold_ideal_affine, code=1)
-        nib.save(temp_bold_nii, temp_bold_path)
-        del first_frame, temp_bold_nii
-
-        # 保存 Mask
-        temp_mask_nii = nib.Nifti1Image(mask_data_np.astype(np.uint8), mask_ideal_affine)
-        temp_mask_nii.header.set_qform(mask_ideal_affine, code=1)
-        temp_mask_nii.header.set_sform(mask_ideal_affine, code=1)
-        nib.save(temp_mask_nii, temp_mask_path)
-        del mask_data_np, temp_mask_nii
-
-        # 5. ANTs 重采样 (此时两者的物理中心和方向完美重合)
-        bold_ref_ants = ants.image_read(temp_bold_path)
-        mask_img_ants = ants.image_read(temp_mask_path)
-
-        resampled_mask_img = ants.resample_image_to_target(
-            mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
+        # ✅ 修复：origin 和 spacing 必须转换为 list，不能是 numpy array
+        mask_img_ants = ants.from_numpy(
+            mask_data_np.astype(np.float32),
+            origin=mask_affine[:3, 3].tolist(),  # ✅ 修复：.tolist()
+            spacing=np.sqrt(np.sum(mask_affine[:3, :3] ** 2, axis=0)).tolist(),  # ✅ 修复：.tolist()
+            direction=mask_affine[:3, :3] / np.sqrt(np.sum(mask_affine[:3, :3] ** 2, axis=0))
         )
-        mask_data = resampled_mask_img.numpy() > 0
 
-        self._cleanup_ants_image(resampled_mask_img)
+        try:
+            reg = ants.registration(
+                fixed=bold_ref_ants,
+                moving=mask_img_ants,
+                type_of_transform='Rigid',
+                metric='MI',
+                verbose=False
+            )
+            # 将 Mask 重采样到 BOLD 空间
+            resampled_mask_img = ants.apply_transforms(
+                fixed=bold_ref_ants,
+                moving=mask_img_ants,
+                transformlist=reg['fwdtransforms'],
+                interpolator='nearestNeighbor'
+            )
+            mask_data = resampled_mask_img.numpy() > 0
+            self._cleanup_ants_image(reg)
+            self._cleanup_ants_image(resampled_mask_img)
+        except Exception as e:
+            self.logger.warning(f"  ⚠️ 配准失败 ({e})，尝试直接重采样... ")
+            # 降级方案：直接重采样（依赖头文件准确性）
+            resampled_mask_img = ants.resample_image_to_target(
+                mask_img_ants, bold_ref_ants, interp_type='nearestNeighbor'
+            )
+            mask_data = resampled_mask_img.numpy() > 0
+            self._cleanup_ants_image(resampled_mask_img)
+
         self._cleanup_ants_image(bold_ref_ants)
         self._cleanup_ants_image(mask_img_ants)
 
-        for p in [temp_bold_path, temp_mask_path]:
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except:
-                    pass
+        # 清理临时参考文件
+        if os.path.exists(temp_ref_path):
+            try:
+                os.remove(temp_ref_path)
+            except:
+                pass
 
         # 诊断
         mask_voxel_count = np.sum(mask_data)
         self.logger.info(
-            f"  📊 Mask 脑组织覆盖率: {mask_voxel_count / mask_data.size * 100:.2f}% (体素数: {mask_voxel_count})")
+            f"  📊 Mask 脑组织覆盖率：{mask_voxel_count / mask_data.size * 100:.2f}% (体素数：{mask_voxel_count}) ")
         if mask_voxel_count == 0:
-            raise ValueError("Mask 重采样后全为 0")
+            raise ValueError("Mask 重采样后全为 0，空间严重错位")
 
-        # 6. 流式应用 Mask 到 4D BOLD
+        # 5. 流式应用 Mask 到 4D BOLD
         n_timepoints = bold_shape[3] if len(bold_shape) == 4 else 1
         mm, temp_raw = self._create_memmap(output_path, bold_shape)
         dataobj = bold_nii.dataobj
@@ -849,11 +844,9 @@ class RabbitFunctionalProcessor:
             gc.collect();
             self._close_nibabel_file(bold_nii)
 
-        # ✅ 核心：输出文件使用全新的 bold_ideal_affine！
-        # 这意味着从步骤 2 开始，BOLD 数据将处于一个极其干净、以大脑为中心的标准坐标系中。
-        # 后续的頭動矯正和配准将会因为初始位置极佳而瞬间收敛！
-        self._save_from_memmap(temp_raw, output_path, bold_shape, bold_ideal_affine, bold_header)
-        self.logger.info("  ✅ 掩膜应用完成，已重置物理坐标系")
+        # 6. ✅ 核心：保存时使用原始 Bold Affine (与 Step 1 输出保持一致)
+        self._save_from_memmap(temp_raw, output_path, bold_shape, bold_affine, bold_header)
+        self.logger.info("  ✅ 掩膜应用完成，空间坐标系已保持一致 ")
         return output_path
 
     def motion_correction_stream(self, bold_path: str, output_path: str, ref_idx: int = -1) -> str:
@@ -1169,6 +1162,7 @@ class RabbitFunctionalProcessor:
         try:
             def cb(pct, msg):
                 if progress_callback: progress_callback(pct, msg)
+
 
             cb(5, "步骤 1/8: 统一方向编码...")
             p_bold_reorient = str(output_dir / "01_bold_reoriented.nii.gz")
