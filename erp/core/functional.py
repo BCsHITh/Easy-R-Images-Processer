@@ -1228,7 +1228,7 @@ class RabbitFunctionalProcessor:
                 moving=bold_4d_img,
                 transformlist=transformlist,
                 interpolator='linear',
-                imagetype=3,  # <--- 关键参数：告诉 ITK 这是 4D 时间序列
+                imagetype=3,# <--- 关键参数：告诉 ITK 这是 4D 时间序列
                 verbose=False
             )
 
