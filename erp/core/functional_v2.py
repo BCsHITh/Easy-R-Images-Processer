@@ -47,21 +47,25 @@ class FunctionalProcessorV2:
         """
         prim_bold = ants.image_read(bold_path)
         space = ants.image_read(space_path)
-        prim_bold.set_oringin(space.origin)
+        prim_bold.set_origin(space.origin)
         prim_bold.set_direction(space.direction)
         _prim_bold = ants.image_write(prim_bold, f"{output_path}reorient_bold.nii.gz")#file_1: reorient_bold.nii.gz
 
         motion_corrected_bold = ants.motion_correct(prim_bold)
         _motion_corrected_bold = ants.image_write(motion_corrected_bold, f"{output_path}motion_corrected_bold.nii.gz")#file_2: motion_corrected_bold.nii.gz
 
-        mean_bold = np.mean(motion_corrected_bold[:,:,:,0:5], axis=3)
+        motion_corrected_bold_np = motion_corrected_bold.numpy().copy()
+        mean_bold_np = np.mean(motion_corrected_bold_np[:,:,:,0:5], axis=3)
+        mean_bold = ants.from_numpy(mean_bold_np)
         _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")#file_3: mean_bold.nii.gz
 
-        _mean_bold_path = os.path.join(output_path, "mean_bold.nii.gz")
-        return _mean_bold_path
+        global _mean_bold_path
+        _mean_bold_path = os.path.join(output_path, "mean_bold.nii.gz")#using global variable to deliver the file path
+        _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
+        return _motion_corrected_bold_path
 
 
-    def _get_mask_from_BOLD(self,mean_bold_path: str ,t1w_path: str,output_path: str) :
+    def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, mean_bold_path=_mean_bold_path) :
         """
         获取 BOLD 文件的掩码
         """
@@ -108,42 +112,44 @@ class FunctionalProcessorV2:
             self.logger.error(f"  无法创建精确掩膜")
             return None
 
-    def TR_correction(self, motion_corrected_bold_path: str,prim_mask_path: str ,output_path: str) -> str:
-        """
-        TR 矫正
-        """
-        try:
-            motion_corrected_bold = ants.image_read(motion_corrected_bold_path)
-            TR_corrected = antspymm.time.slice_timing_correction(motion_corrected_bold, TR = 4)
-            _TR_corrected = ants.image_write(TR_corrected, f"{output_path}TR_corrected.nii.gz")#file_7: TR_corrected.nii.gz
-            _TR_corrected_path = os.path.join(output_path, "TR_corrected.nii.gz")
-            return _TR_corrected_path
-        except:
-            self.logger.error(f"  无法对 {motion_corrected_bold_path} 进行 TR 矫正")
-            return None
+    # def TR_correction(self, motion_corrected_bold_path: str,prim_mask_path: str ,output_path: str) -> str:
+    #     """
+    #     TR 矫正
+    #     """
+    #     try:
+    #         motion_corrected_bold = ants.image_read(motion_corrected_bold_path)
+    #         TR_corrected = antspymm.time.slice_timing_correction(motion_corrected_bold, TR = 4)
+    #         _TR_corrected = ants.image_write(TR_corrected, f"{output_path}TR_corrected.nii.gz")#file_7: TR_corrected.nii.gz
+    #         _TR_corrected_path = os.path.join(output_path, "TR_corrected.nii.gz")
+    #         return _TR_corrected_path
+    #     except:
+    #         self.logger.error(f"  无法对 {motion_corrected_bold_path} 进行 TR 矫正")
+    #         return None
 
-    def EPI_correction(self, TR_corrected_path: str, prim_mask_path: str, output_path: str) -> str:
+    def EPI_correction(self, _motion_corrected_bold_path: str, prim_mask_path: str, output_path: str) -> str:
         """
         EPI 矫正
         """
         try:
-            TR_corrected = ants.image_read(TR_corrected_path)
+            TR_corrected = ants.image_read(_motion_corrected_bold_path)
             prim_mask = ants.image_read(prim_mask_path)
             EPI_corrected = ants.n4_bias_field_correction(TR_corrected, prim_mask)
             _EPI_corrected = ants.image_write(EPI_corrected, f"{output_path}EPI_corrected.nii.gz")#file_8: EPI_corrected.nii.gz
             _EPI_corrected_path = os.path.join(output_path, "EPI_corrected.nii.gz")
             return _EPI_corrected_path
         except:
-            self.logger.error(f"  无法对 {TR_corrected_path} 进行 EPI 矫正")
+            self.logger.error(f"  无法对 {_motion_corrected_bold_path} 进行 EPI 矫正")
             return None
 
-    def _apply_mask_to_BOLD(self, _EPI_corrected_path: str, prim_mask_path: str, output_path: str) :
+    def _apply_mask_to_BOLD(self, _EPI_corrected_path: str, prim_mask_path: str,_ac_template_path: str , output_path: str) :
         """
         将掩码应用到 BOLD 文件
         """
         try:
             brain = ants.apply_mask(ants.image_read(_EPI_corrected_path), ants.image_read(prim_mask_path))
             _brain = ants.image_write(brain, f"{output_path}applied_mask_bold.nii.gz")#file_5: applied_mask_bold.nii.gz
+            # _brain_path = os.path.join(output_path, "applied_mask_bold.nii.gz")
+            # return _brain_path
             _brain_path = os.path.join(output_path, "applied_mask_bold.nii.gz")
             return _brain_path
         except:
@@ -151,14 +157,14 @@ class FunctionalProcessorV2:
             return None
 
 
-    def apply_bold_to_t1w(self, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str= None) -> str:
+    def apply_bold_to_t1w(self, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str) -> str:
         """
         将 BOLD 文件应用到 T1w 文件
         """
         try:
             self.logger.info(f"  正在应用 {brain_path} ")
             brain = ants.image_read(brain_path)
-            space = ants.image_read(space_path)
+            space = ants.apply_mask(ants.image_read(space_path),ants.image_read(_ac_template_path))
 
             bold_registration = ants.registration(fixed=space,
                                                   moving=brain,
@@ -177,7 +183,7 @@ class FunctionalProcessorV2:
             return apply_warp
 
         except:
-            self.logger.error(f"  无法将 {brain} 应用")
+            self.logger.error(f"  无法将 {brain_path} 应用")
             return None
 
     # def apply_bold_to_space(self, ac_mask_path: str, bold_path: str ,space_path: str ,t1w_affine_path: str ,t1w_mat_path: str ,output_path: str) -> str:
