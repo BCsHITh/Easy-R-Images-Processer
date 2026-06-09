@@ -454,11 +454,11 @@ class FunctionalWorkerV2(QThread):
 
             # 步骤 2: 获取掩码
             self.progress.emit(30, "步骤 2/5: 获取脑掩码...")
-            mean_bold_path = os.path.join(str(output_dir), "mean_bold.nii.gz")
+            reorient_mean_bold_path = os.path.join(str(output_dir), "reorient_mean_bold.nii.gz")
             prim_mask_path = processor._get_mask_from_BOLD(
                 t1w_path=self.params['t1w_path'],
                 output_path=str(output_dir) + "/",
-                mean_bold_path=mean_bold_path
+                _reorient_mean_bold_path=reorient_mean_bold_path
             )
             if prim_mask_path:
                 steps_completed.append("mask_created")
@@ -481,7 +481,7 @@ class FunctionalWorkerV2(QThread):
             # 步骤 4: EPI 校正
             self.progress.emit(70, "步骤 4/5: EPI 偏置场校正...")
             epi_corrected_path = processor.EPI_correction(
-                _motion_corrected_bold_path=motion_corrected_path,
+                _reorient_mean_bold_path=reorient_mean_bold_path,
                 prim_mask_path=prim_mask_path,
                 output_path=str(output_dir) + "/"
             )

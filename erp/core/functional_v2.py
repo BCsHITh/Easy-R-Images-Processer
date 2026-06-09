@@ -131,39 +131,45 @@ class FunctionalProcessorV2:
                 motion_corrected_bold: 头动矫正
                 mean_bold:取时间轴 [0:5] 平均
         """
+
         prim_bold = ants.image_read(bold_path)
+        motion_corrected_bold = ants.motion_correction(prim_bold)
+        motion_corrected_bold['motion_corrected'].to_file(f"{output_path}motion_corrected_bold.nii.gz")
+
+        motion_corrected_bold_to_np = motion_corrected_bold['motion_corrected'].numpy().copy()
+        #motion_corrected_bold_np = motion_corrected_bold_to_np.numpy().copy()
+        mean_bold_np = np.mean(motion_corrected_bold_to_np[:, :, :, 0:5], axis=3)
+        mean_bold = ants.from_numpy(mean_bold_np)
+        _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")  # file_2: mean_bold.nii.gz
+
+        _mean_bold_path = os.path.join(output_path,
+                                       "mean_bold.nii.gz")
+        _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
+
+        prim_bold = ants.image_read(_mean_bold_path)
         space = ants.image_read(space_path)
         prim_bold.set_origin(space.origin)
         prim_bold.set_direction(space.direction)
-        _prim_bold = ants.image_write(prim_bold, f"{output_path}reorient_bold.nii.gz")#file_1: reorient_bold.nii.gz
-
-        motion_corrected_bold = ants.motion_correct(prim_bold)
-        _motion_corrected_bold = ants.image_write(motion_corrected_bold, f"{output_path}motion_corrected_bold.nii.gz")#file_2: motion_corrected_bold.nii.gz
-
-        motion_corrected_bold_np = motion_corrected_bold.numpy().copy()
-        mean_bold_np = np.mean(motion_corrected_bold_np[:,:,:,0:5], axis=3)
-        mean_bold = ants.from_numpy(mean_bold_np)
-        _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")#file_3: mean_bold.nii.gz
+        _reorient_mean_bold = ants.image_write(prim_bold, f"{output_path}reorient_mean_bold.nii.gz")#file_3: reorient_mean_bold.nii.gz
+        _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
 
 
-        # global _mean_bold_path
-        _mean_bold_path = os.path.join(output_path, "mean_bold.nii.gz")#using global variable to deliver the file path
-        _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
-        return _motion_corrected_bold_path
+
+        return _reorient_mean_bold_path
 
 
-    def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, mean_bold_path:str = None) :
+    def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, _reorient_mean_bold_path:str = None) :
         """
         获取 BOLD 文件的掩码
         """
         try:
-            mean_bold = ants.image_read(mean_bold_path)
+            mean_bold = ants.image_read(_reorient_mean_bold_path)
             prim_mask = ants.get_mask(mean_bold)
             _prim_mask = ants.image_write(prim_mask ,f"{output_path}prim_bold_mask.nii.gz")#file_4: prim_bold_mask.nii.gz
             return _prim_mask
 
         except:
-            self.logger.error(f"  无法从 {mean_bold_path} 获取掩码，尝试从 {t1w_path} 生成")
+            self.logger.error(f"  无法从 {_reorient_mean_bold_path} 获取掩码，尝试从 {t1w_path} 生成")
             prim_mask = ants.get_mask(ants.image_read(t1w_path))
             _prim_mask = ants.image_write(prim_mask ,f"{output_path}prim_bold_mask.nii.gz")#file_4: prim_bold_mask.nii.gz
 
@@ -188,13 +194,21 @@ class FunctionalProcessorV2:
                 # t1_mask = ants.get_mask(t1)
                 # ac_mask = mask * t1_mask
                 space = ants.image_read(space_path)
-                ac_template = atlas_mask * space
+                space_np = space.numpy().copy()
+                ac_template_np = atlas_mask * space_np
+                ac_template = ants.from_numpy(ac_template_np)
                 # _ac_template = ants.image_write(ac_template, f"{output_path}accurate_mask.nii.gz")
 
             except FileNotFoundError:
                 self.logger.error(f"  无法从 {space_path} 获取掩码，尝试使用bold掩膜")
                 prim_mask = ants.image_read(prim_mask_path)
-                ac_template = atlas_mask * prim_mask
+                prim_mask_np = prim_mask.numpy().copy()
+                ac_template_np = atlas_mask * prim_mask_np
+                ac_template = ants.image_write(ac_template_np, f"{output_path}accurate_mask.nii.gz")
+
+            space = ants.image_read(space_path)
+            ac_template.set_origin(space.origin)
+            ac_template.set_direction(space.direction)
             _ac_template = ants.image_write(ac_template, f"{output_path}accurate_mask.nii.gz")#file_6: accurate_mask.nii.gz
             _ac_template_path = os.path.join(output_path, "accurate_mask.nii.gz")
             return _ac_template_path
@@ -216,20 +230,20 @@ class FunctionalProcessorV2:
     #         self.logger.error(f"  无法对 {motion_corrected_bold_path} 进行 TR 矫正")
     #         return None
 
-    def EPI_correction(self, _motion_corrected_bold_path: str, prim_mask_path: str, output_path: str) -> str:
+    def EPI_correction(self, _reorient_mean_bold_path: str, output_path: str, prim_mask_path: str) -> str:
         """
         EPI 矫正
         """
         try:
-            TR_corrected = ants.image_read(_motion_corrected_bold_path)
+            reorient_mean_bold = ants.image_read(_reorient_mean_bold_path)
             prim_mask = ants.image_read(prim_mask_path)
-            EPI_corrected = ants.n4_bias_field_correction(TR_corrected, prim_mask)
+            EPI_corrected = ants.n4_bias_field_correction(reorient_mean_bold)
             _EPI_corrected = ants.image_write(EPI_corrected, f"{output_path}EPI_corrected.nii.gz")#file_8: EPI_corrected.nii.gz
             _EPI_corrected_path = os.path.join(output_path, "EPI_corrected.nii.gz")
             return _EPI_corrected_path
         except:
-            self.logger.error(f"  无法对 {_motion_corrected_bold_path} 进行 EPI 矫正")
-            return None
+            self.logger.error(f"  无法对 {_reorient_mean_bold_path} 进行 N4 矫正，自动跳过")
+            return _reorient_mean_bold_path
 
     def _apply_mask_to_BOLD(self, _EPI_corrected_path: str, prim_mask_path: str,_ac_template_path: str , output_path: str) :
         """
