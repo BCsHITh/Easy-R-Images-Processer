@@ -506,6 +506,7 @@ class FunctionalWorkerV2(QThread):
             # 步骤 6: BOLD 配准到 T1w 空间
             self.progress.emit(95, "步骤 6/6: BOLD 配准到结构像空间...")
             bold_in_t1w = processor.apply_bold_to_t1w(
+                t1w_path = self.params['t1w_path'],
                 brain_path=brain_path,
                 space_path=self.params['space_path'],
                 output_path=str(output_dir) + "/",

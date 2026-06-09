@@ -261,7 +261,7 @@ class FunctionalProcessorV2:
             return None
 
 
-    def apply_bold_to_t1w(self, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str) -> str:
+    def apply_bold_to_t1w(self,t1w_path: str, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str) -> str:
         """
         将 BOLD 文件应用到 T1w 文件
         """
@@ -270,16 +270,12 @@ class FunctionalProcessorV2:
             brain = ants.image_read(brain_path)
             ac_template = ants.image_read(_ac_template_path)
             # space = ants.mask_image(ants.image_read(space_path),ants.image_read(_ac_template_path))
-
-            ac_template_np = ac_template.numpy().copy()
+            t1w = ants.image_read(t1w_path)
             space_prim = ants.image_read(space_path)
-            space_np = space_prim.numpy().copy()
-            ac_template_np[ac_template_np > 0] = 1
 
-            space = ants.from_numpy(space_np * ac_template_np)
-            space.set_origin(space_prim.origin)
-            space.set_spacing(space_prim.spacing)
-            space.set_direction(space_prim.direction)
+            ac_mask = ants.threshold_image(ac_template, 'Otsu', 0)
+            space = ants.mask_image(space_prim, ac_mask)
+            ants.image_write(space, f"{output_path}brain_space.nii.gz")
 
             #debug information
             self.logger.info(
