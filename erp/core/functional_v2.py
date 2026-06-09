@@ -7,14 +7,9 @@ import time
 import hashlib
 import tempfile
 import numpy as np
-import antspymm
-import nibabel as nib
-from ants import registration
-from scipy.ndimage import gaussian_filter
-from nibabel import orientations
 from pathlib import Path
 from typing import List, Optional, Dict, Callable, Tuple, Union
-from scipy.interpolate import interp1d
+#from scipy.interpolate import interp1d
 
 try:
     import ants
@@ -34,6 +29,97 @@ class FunctionalProcessorV2:
                 "ANTsPy 未安装！\n"
                 "请使用 conda 安装：conda install -c conda-forge antspyx"
             )
+
+    def _file_and_dir_check(self, file_path: str, target_filename: Optional[str] = None) -> bool:
+        """
+        文件与目录完整性检查
+
+        Args:
+            file_path: 文件或目录的完整路径
+            target_filename: 目标文件名（可选），如果提供则检查该文件是否存在于路径中
+
+        Returns:
+            bool: 检查通过返回 True，否则返回 False
+        """
+        try:
+            # 1. 路径存在性检查
+            if not file_path or not isinstance(file_path, str):
+                self.logger.error("❌ 文件路径为空或无效")
+                return False
+
+            path = Path(file_path)
+
+            # 2. 判断是文件还是目录
+            if path.is_file():
+                # 文件检查分支
+                # 3. 文件可读性检查
+                if not os.access(file_path, os.R_OK):
+                    self.logger.error(f"❌ 文件不可读：{file_path}")
+                    return False
+
+                # 4. 文件类型检查（NIfTI 格式）
+                valid_extensions = ['.nii', '.nii.gz']
+                file_ext = ''.join(path.suffixes).lower()
+                if file_ext not in valid_extensions:
+                    self.logger.warning(f"⚠️ 文件格式可能不支持：{file_ext}（期望：{valid_extensions}）")
+
+                # 5. 文件名检查（如果提供了目标文件名）
+                if target_filename and path.name != target_filename:
+                    self.logger.warning(f"⚠️ 文件名不匹配：期望 '{target_filename}'，实际 '{path.name}'")
+
+                # 6. 文件大小检查（避免空文件）
+                if path.stat().st_size == 0:
+                    self.logger.error(f"❌ 文件大小为 0：{file_path}")
+                    return False
+
+                self.logger.info(f"✅ 文件检查通过：{path.name}")
+                return True
+
+            elif path.is_dir():
+                # 目录检查分支
+                # 3. 目录可读性检查
+                if not os.access(file_path, os.R_OK):
+                    self.logger.error(f"❌ 目录不可访问：{file_path}")
+                    return False
+
+                # 4. 如果提供了目标文件名，检查该文件是否在目录中
+                if target_filename:
+                    target_file = path / target_filename
+                    if not target_file.exists():
+                        self.logger.error(f"❌ 目标文件不存在于目录中：{target_filename}")
+                        return False
+
+                    # 检查目标文件是否可读
+                    if not os.access(str(target_file), os.R_OK):
+                        self.logger.error(f"❌ 目标文件不可读：{target_file}")
+                        return False
+
+                    # 检查目标文件大小
+                    if target_file.stat().st_size == 0:
+                        self.logger.error(f"❌ 目标文件大小为 0：{target_file}")
+                        return False
+
+                    self.logger.info(f"✅ 目录中的文件检查通过：{target_filename}")
+                else:
+                    self.logger.info(f"✅ 目录检查通过：{path}")
+
+                return True
+            else:
+                # 路径不存在
+                self.logger.error(f"❌ 路径不存在：{file_path}")
+                return False
+
+        except PermissionError as e:
+            self.logger.error(f"❌ 权限错误：{e}")
+            return False
+        except FileNotFoundError as e:
+            self.logger.error(f"❌ 文件未找到：{e}")
+            return False
+        except Exception as e:
+            self.logger.error(f"❌ 文件检查过程中发生未知错误：{e}", exc_info=True)
+            return False
+
+
 
     def _standardize_orientation(self, bold_path: str, space_path: str ,output_path: str) -> str:
         """
@@ -59,6 +145,7 @@ class FunctionalProcessorV2:
         mean_bold = ants.from_numpy(mean_bold_np)
         _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")#file_3: mean_bold.nii.gz
 
+
         global _mean_bold_path
         _mean_bold_path = os.path.join(output_path, "mean_bold.nii.gz")#using global variable to deliver the file path
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
@@ -74,6 +161,7 @@ class FunctionalProcessorV2:
             prim_mask = ants.get_mask(mean_bold)
             _prim_mask = ants.image_write(prim_mask ,f"{output_path}prim_bold_mask.nii.gz")#file_4: prim_bold_mask.nii.gz
             return _prim_mask
+
         except:
             self.logger.error(f"  无法从 {mean_bold_path} 获取掩码，尝试从 {t1w_path} 生成")
             prim_mask = ants.get_mask(ants.image_read(t1w_path))
@@ -81,6 +169,8 @@ class FunctionalProcessorV2:
 
             _prim_mask_path = os.path.join(output_path, "prim_bold_mask.nii.gz")
             return _prim_mask_path
+
+
 
 
     def _create_accurate_mask(self, prim_mask_path: str, space_path: str, atlas_path: str, output_path: str):
@@ -185,15 +275,6 @@ class FunctionalProcessorV2:
         except:
             self.logger.error(f"  无法将 {brain_path} 应用")
             return None
-
-    # def apply_bold_to_space(self, ac_mask_path: str, bold_path: str ,space_path: str ,t1w_affine_path: str ,t1w_mat_path: str ,output_path: str) -> str:
-    #     """
-    #     将 BOLD 文件应用到 标准模板 文件
-    #     """
-    #     try:
-    #
-    #     except:
-    #         return None
 
 
 
