@@ -468,6 +468,7 @@ class FunctionalWorkerV2(QThread):
             # 步骤 3: 创建精确掩码
             self.progress.emit(50, "步骤 3/5: 创建精确掩码...")
             ac_template_path = processor._create_accurate_mask(
+                t1w_path=self.params['t1w_path'],
                 prim_mask_path=prim_mask_path,
                 space_path=self.params['space_path'],
                 atlas_path=self.params['atlas_path'],

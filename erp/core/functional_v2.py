@@ -178,7 +178,7 @@ class FunctionalProcessorV2:
 
 
 
-    def _create_accurate_mask(self, prim_mask_path: str, space_path: str, atlas_path: str, output_path: str):
+    def _create_accurate_mask(self,t1w_path: str ,prim_mask_path: str, space_path: str, atlas_path: str, output_path: str):
         """
         创建一个更准确、更精确的掩码
         """
@@ -261,7 +261,7 @@ class FunctionalProcessorV2:
             return None
 
 
-    def apply_bold_to_t1w(self,t1w_path: str, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str) -> str:
+    def apply_bold_to_t1w(self,t1w_path: str, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str):
         """
         将 BOLD 文件应用到 T1w 文件
         """
