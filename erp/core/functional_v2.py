@@ -149,11 +149,10 @@ class FunctionalProcessorV2:
         prim_bold = ants.image_read(_mean_bold_path)
         space = ants.image_read(space_path)
         prim_bold.set_origin(space.origin)
+        prim_bold.set_spacing(space.spacing)
         prim_bold.set_direction(space.direction)
         _reorient_mean_bold = ants.image_write(prim_bold, f"{output_path}reorient_mean_bold.nii.gz")#file_3: reorient_mean_bold.nii.gz
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
-
-
 
         return _reorient_mean_bold_path
 
@@ -166,16 +165,16 @@ class FunctionalProcessorV2:
             mean_bold = ants.image_read(_reorient_mean_bold_path)
             prim_mask = ants.get_mask(mean_bold)
             _prim_mask = ants.image_write(prim_mask ,f"{output_path}prim_bold_mask.nii.gz")#file_4: prim_bold_mask.nii.gz
-            return _prim_mask
+            _prim_mask_path = os.path.join(output_path, "prim_bold_mask.nii.gz")
+            return _prim_mask_path
 
-        except:
-            self.logger.error(f"  无法从 {_reorient_mean_bold_path} 获取掩码，尝试从 {t1w_path} 生成")
+        except Exception as e:
+            self.logger.error(f"  无法从 {_reorient_mean_bold_path} 获取掩码，尝试从 {t1w_path} 生成。{e}")
             prim_mask = ants.get_mask(ants.image_read(t1w_path))
             _prim_mask = ants.image_write(prim_mask ,f"{output_path}prim_bold_mask.nii.gz")#file_4: prim_bold_mask.nii.gz
 
             _prim_mask_path = os.path.join(output_path, "prim_bold_mask.nii.gz")
             return _prim_mask_path
-
 
 
 
@@ -204,16 +203,17 @@ class FunctionalProcessorV2:
                 prim_mask = ants.image_read(prim_mask_path)
                 prim_mask_np = prim_mask.numpy().copy()
                 ac_template_np = atlas_mask * prim_mask_np
-                ac_template = ants.image_write(ac_template_np, f"{output_path}accurate_mask.nii.gz")
+                ac_template = ants.from_numpy(ac_template_np)
 
             space = ants.image_read(space_path)
             ac_template.set_origin(space.origin)
+            ac_template.set_spacing(space.spacing)
             ac_template.set_direction(space.direction)
             _ac_template = ants.image_write(ac_template, f"{output_path}accurate_mask.nii.gz")#file_6: accurate_mask.nii.gz
             _ac_template_path = os.path.join(output_path, "accurate_mask.nii.gz")
             return _ac_template_path
-        except:
-            self.logger.error(f"  无法创建精确掩膜")
+        except Exception as e:
+            self.logger.error(f"  无法创建精确掩膜。{e}")
             return None
 
     # def TR_correction(self, motion_corrected_bold_path: str,prim_mask_path: str ,output_path: str) -> str:
@@ -230,19 +230,19 @@ class FunctionalProcessorV2:
     #         self.logger.error(f"  无法对 {motion_corrected_bold_path} 进行 TR 矫正")
     #         return None
 
-    def EPI_correction(self, _reorient_mean_bold_path: str, output_path: str, prim_mask_path: str) -> str:
+    def EPI_correction(self, _reorient_mean_bold_path: str, prim_mask_path: str, output_path: str) -> str:
         """
         EPI 矫正
         """
         try:
             reorient_mean_bold = ants.image_read(_reorient_mean_bold_path)
             prim_mask = ants.image_read(prim_mask_path)
-            EPI_corrected = ants.n4_bias_field_correction(reorient_mean_bold)
+            EPI_corrected = ants.n4_bias_field_correction(image = reorient_mean_bold, mask = prim_mask)
             _EPI_corrected = ants.image_write(EPI_corrected, f"{output_path}EPI_corrected.nii.gz")#file_8: EPI_corrected.nii.gz
             _EPI_corrected_path = os.path.join(output_path, "EPI_corrected.nii.gz")
             return _EPI_corrected_path
-        except:
-            self.logger.error(f"  无法对 {_reorient_mean_bold_path} 进行 N4 矫正，自动跳过")
+        except Exception as e:
+            self.logger.error(f"  无法对 {_reorient_mean_bold_path} 进行 N4 矫正，自动跳过。{e}")
             return _reorient_mean_bold_path
 
     def _apply_mask_to_BOLD(self, _EPI_corrected_path: str, prim_mask_path: str,_ac_template_path: str , output_path: str) :
@@ -250,14 +250,14 @@ class FunctionalProcessorV2:
         将掩码应用到 BOLD 文件
         """
         try:
-            brain = ants.apply_mask(ants.image_read(_EPI_corrected_path), ants.image_read(prim_mask_path))
+            brain = ants.mask_image(ants.image_read(_EPI_corrected_path), ants.image_read(prim_mask_path))
             _brain = ants.image_write(brain, f"{output_path}applied_mask_bold.nii.gz")#file_5: applied_mask_bold.nii.gz
             # _brain_path = os.path.join(output_path, "applied_mask_bold.nii.gz")
             # return _brain_path
             _brain_path = os.path.join(output_path, "applied_mask_bold.nii.gz")
             return _brain_path
-        except:
-            self.logger.error(f"  无法将掩码应用到 {_EPI_corrected_path}")
+        except Exception as e:
+            self.logger.error(f"  无法将掩码应用到 {_EPI_corrected_path}。{e}")
             return None
 
 
@@ -268,12 +268,55 @@ class FunctionalProcessorV2:
         try:
             self.logger.info(f"  正在应用 {brain_path} ")
             brain = ants.image_read(brain_path)
-            space = ants.apply_mask(ants.image_read(space_path),ants.image_read(_ac_template_path))
+            ac_template = ants.image_read(_ac_template_path)
+            # space = ants.mask_image(ants.image_read(space_path),ants.image_read(_ac_template_path))
+
+            ac_template_np = ac_template.numpy().copy()
+            space_prim = ants.image_read(space_path)
+            space_np = space_prim.numpy().copy()
+            ac_template_np[ac_template_np > 0] = 1
+
+            space = ants.from_numpy(space_np * ac_template_np)
+            space.set_origin(space_prim.origin)
+            space.set_spacing(space_prim.spacing)
+            space.set_direction(space_prim.direction)
+
+            #debug information
+            self.logger.info(
+                f"brain shape={brain.shape}, "
+                f"dim={brain.dimension}"
+            )
+
+            self.logger.info(
+                f"space shape={space.shape}, "
+                f"dim={space.dimension}"
+            )
+
+            self.logger.info(
+                f"ac_template shape={ac_template.shape}, "
+                f"dim={ac_template.dimension}"
+            )
+
+            self.logger.info(
+                f"brain spacing={brain.spacing}"
+            )
+
+            self.logger.info(
+                f"space spacing={space.spacing}"
+            )
+
+            self.logger.info(
+                f"brain origin={brain.origin}"
+            )
+
+            self.logger.info(
+                f"space origin={space.origin}"
+            )
 
             bold_registration = ants.registration(fixed=space,
                                                   moving=brain,
-                                                  type_of_transform='SyNBold',
-                                                  syn_metric="CC",
+                                                  type_of_transform='SyN',
+                                                  syn_metric="mattes",
                                                   reg_iterations=(40,20,0),
                                                   total_sigma=0.5)
             ants.image_write(bold_registration['warpedmovout'], f"{output_path}bold_warpedmovout.nii.gz")
@@ -286,8 +329,8 @@ class FunctionalProcessorV2:
 
             return apply_warp
 
-        except:
-            self.logger.error(f"  无法将 {brain_path} 应用")
+        except Exception as e:
+            self.logger.error(f"  无法将 {brain_path} 应用。{e}")
             return None
 
 
