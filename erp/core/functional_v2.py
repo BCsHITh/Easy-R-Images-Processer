@@ -146,13 +146,13 @@ class FunctionalProcessorV2:
         _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")#file_3: mean_bold.nii.gz
 
 
-        global _mean_bold_path
+        # global _mean_bold_path
         _mean_bold_path = os.path.join(output_path, "mean_bold.nii.gz")#using global variable to deliver the file path
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
         return _motion_corrected_bold_path
 
 
-    def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, mean_bold_path=_mean_bold_path) :
+    def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, mean_bold_path:str = None) :
         """
         获取 BOLD 文件的掩码
         """
