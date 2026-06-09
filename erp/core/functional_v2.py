@@ -323,9 +323,10 @@ class FunctionalProcessorV2:
             apply_warp = ants.apply_transforms(fixed=space,
                                                moving=brain,
                                                transformlist=bold_registration['fwdtransforms'],
-                                               interpolator='lanczosWindowedSinc',
-                                               imagetype=3)
+                                               interpolator='bSpline')
+                                               #imagetype=3)
             ants.image_write(apply_warp, f"{output_path}apply_warp.nii.gz")
+
 
             return apply_warp
 
