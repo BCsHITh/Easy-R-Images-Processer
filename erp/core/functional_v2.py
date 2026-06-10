@@ -425,9 +425,9 @@ class FunctionalProcessorV2:
                                                 moving = brain,
                                                 type_of_transform='Rigid',
                                                 aff_metric='CC',
-                                                aff_iterations=(100,70,50,0),
+                                                aff_iterations=(50,30,20,0),
                                                 total_sigma=0.5,
-                                                aff_sampling='gaussian',
+
                                                 verbose=True
                                                 )
 
@@ -436,7 +436,7 @@ class FunctionalProcessorV2:
                                                   moving=brain_resampled,
                                                   type_of_transform='SyN',
                                                   syn_metric="mattes",
-                                                  reg_iterations=(100,70,50,0),
+                                                  reg_iterations=(50,30,20,0),
                                                   total_sigma=0.5,
                                                   output_inverse_warp=False,
                                                   verbose=True)
