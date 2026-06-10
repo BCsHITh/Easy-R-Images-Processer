@@ -378,60 +378,74 @@ class FunctionalProcessorV2:
             space.set_spacing(space_prim.spacing)
             space.set_direction(space_prim.direction)
             ac_mask = ants.from_numpy(ac_template_np)
+            ac_mask.set_origin(space_prim.origin)
+            ac_mask.set_spacing(space_prim.spacing)
+            ac_mask.set_direction(space_prim.direction)
 
             ants.image_write(space, f"{output_path}brain_space.nii.gz")
             ants.image_write(ac_mask, f"{output_path}binary_ac_mask.nii.gz")
 
             #debug information
-            self.logger.info(
-                f"brain shape={brain.shape}, "
-                f"dim={brain.dimension}"
-            )
-
-            self.logger.info(
-                f"space shape={space.shape}, "
-                f"dim={brain.dimension}"
-            )
-
-            self.logger.info(
-                f"ac_template shape={ac_template.shape}, "
-                f"dim={ac_template.dimension}"
-            )
-
-            self.logger.info(
-                f"brain spacing={brain.spacing}"
-            )
-
-            self.logger.info(
-                f"space spacing={space.spacing}"
-            )
-
-            self.logger.info(
-                f"brain origin={brain.origin}"
-            )
-
-            self.logger.info(
-                f"space origin={space.origin}"
-            )
+            # self.logger.info(
+            #     f"brain shape={brain.shape}, "
+            #     f"dim={brain.dimension}"
+            # )
+            #
+            # self.logger.info(
+            #     f"space shape={space.shape}, "
+            #     f"dim={brain.dimension}"
+            # )
+            #
+            # self.logger.info(
+            #     f"ac_template shape={ac_template.shape}, "
+            #     f"dim={ac_template.dimension}"
+            # )
+            #
+            # self.logger.info(
+            #     f"brain spacing={brain.spacing}"
+            # )
+            #
+            # self.logger.info(
+            #     f"space spacing={space.spacing}"
+            # )
+            #
+            # self.logger.info(
+            #     f"brain origin={brain.origin}"
+            # )
+            #
+            # self.logger.info(
+            #     f"space origin={space.origin}"
+            # )
 
             # ======================================================================
             # ✅ 修复2：解决缩角落 → 把 space 重采样到 T1W 空间，而不是 brain
             # ======================================================================
-            brain_resampled = ants.resample_image_to_target(brain, t1w, interp_type='bSpline', verbose=True)
+            # brain_resampled = ants.resample_image_to_target(brain, space, interp_type='bSpline', verbose=True)
+            brain_resampled = ants.registration(fixed=space,
+                                                moving = brain,
+                                                type_of_transform='Rigid',
+                                                aff_metric='CC',
+                                                aff_iterations=(100,70,50,0),
+                                                total_sigma=0.5,
+                                                aff_sampling='gaussian',
+                                                verbose=True
+                                                )
 
-            bold_registration = ants.registration(fixed=t1w,  # ✅ 修复3：fixed 改为 T1w，不再缩角落
+
+            bold_registration = ants.registration(fixed=space,
                                                   moving=brain_resampled,
                                                   type_of_transform='SyN',
                                                   syn_metric="mattes",
                                                   reg_iterations=(100,70,50,0),
                                                   total_sigma=0.5,
-                                                  output_inverse_warp=False)
+                                                  output_inverse_warp=False,
+                                                  verbose=True)
             warped_image = bold_registration['warpedmovout']
             # warped_image = ants.resample_image_to_target(warped_image, t1w, interp_type='linear')  # 👈加这行
 
             ants.image_write(warped_image, f"{output_path}bold_warpedmovout.nii.gz")
 
-            apply_warp = ants.apply_transforms(fixed=t1w,
+            apply_warp = ants.apply_transforms(fixed=space,
                                                moving=brain_resampled,
                                                transformlist=bold_registration['fwdtransforms'],
                                                interpolator='linear',
