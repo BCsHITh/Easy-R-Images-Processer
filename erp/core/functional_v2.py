@@ -149,7 +149,7 @@ class FunctionalProcessorV2:
         prim_bold = ants.image_read(_mean_bold_path)
         space = ants.image_read(space_path)
         prim_bold.set_origin(space.origin)
-        prim_bold.set_spacing(space.spacing)
+        # prim_bold.set_spacing(space.spacing)
         prim_bold.set_direction(space.direction)
         _reorient_mean_bold = ants.image_write(prim_bold, f"{output_path}reorient_mean_bold.nii.gz")#file_3: reorient_mean_bold.nii.gz
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
