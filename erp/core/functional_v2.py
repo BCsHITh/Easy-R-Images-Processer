@@ -535,6 +535,7 @@ class FunctionalProcessorV2:
                                                   type_of_transform='SyN',
                                                   syn_metric="mattes",
                                                   reg_iterations=(50,30,20,0),
+                                                  flow_sigma=3.0,
                                                   total_sigma=0.5,
                                                   output_inverse_warp=False,
                                                   verbose=True)
