@@ -608,6 +608,14 @@ class FunctionalProcessorV2:
     #         return None
     def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
                           _ac_template_path: str):
+        """
+        :argument
+                t1w: T1w结构像（平均化）
+                brain(applied_mask_bold): 应用了掩膜的bold
+                space: 标准空间
+                ac_template: 用于结构像的精确模板
+
+        """
         import os
         import numpy as np
         try:
@@ -672,32 +680,35 @@ class FunctionalProcessorV2:
                 traceback.print_exc()
                 return None
 
-            # img_down_brain_final = ants.resample_image(
-            #     image=brain_final,
-            #     resample_params=(1.0, 1.0, 1.0),
-            #     use_voxels=False,
-            #     interp_type=0
-            # )
-
-            img_down_space_original = ants.resample_image(
-                image=space_original,
+            img_down_brain_final = ants.resample_image(
+                image=brain_final,
                 resample_params=(1.0, 1.0, 1.0),
                 use_voxels=False,
                 interp_type=0
             )
 
+            img_down_space_original = ants.resample_image(
+                image=space_original,
+                resample_params=(0.5, 0.5, 0.5),
+                use_voxels=False,
+                interp_type=0
+            )
+
+
+
+
             # ========= 4. 配准：fixed = 原始标准模板（关键！） =========
             # 刚性配准
             bold_reg_rigid = ants.registration(
                 fixed=img_down_space_original,  # 使用【原始模板】，空间和BOLD完全一致space_original
-                moving=brain_final,
+                moving=img_down_brain_final,#brain_final
                 type_of_transform='Rigid',
-                aff_metric='CC',
+                aff_metric='mattes',
                 aff_iterations=(200, 100, 5),
-                aff_shrink_factors=(4, 2, 1),
-                aff_smoothing_sigmas=(2, 1, 0),
+                aff_shrink_factors=(8, 4, 2),
+                aff_smoothing_sigmas=(3, 2, 1),
                 total_sigma=0.5,
-                convergence_threshold=1e-04,
+                # convergence_threshold=1e-04,
                 sampling_percentage=0.1,
                 verbose=True
             )
@@ -705,13 +716,14 @@ class FunctionalProcessorV2:
             # 非线性SyN配准
             bold_reg = ants.registration(
                 fixed=img_down_space_original,
-                moving=bold_reg_rigid,
+                moving=brain_final,
+                initial_transform=bold_reg_rigid['fwdtransforms'][0],
                 type_of_transform='SyN',
                 syn_metric="mattes",
                 reg_iterations=(20, 10, 0),
                 flow_sigma=3.0,
                 total_sigma=0.5,
-                convergence_threshold=1e-04,
+                # convergence_threshold=1e-04,
                 sampling_percentage=0.1,
                 output_inverse_warp=False,
                 verbose=True
@@ -723,7 +735,7 @@ class FunctionalProcessorV2:
 
             apply_warp = ants.apply_transforms(
                 fixed=img_down_space_original,
-                moving=brain_final,
+                moving=img_down_brain_final,#brain_final
                 transformlist=bold_reg['fwdtransforms'],
                 interpolator='linear',
                 imagetype=0,
@@ -909,11 +921,16 @@ class FunctionalProcessorV2:
     #         return result_paths
     def run(
             self,
-            bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
-            t1w_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/T1w_averaged.nii.gz",
-            space_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/space-RBT_V1_T1w.nii.gz",
-            atlas_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/RBT_atlas.nii.gz",
-            output_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/out_test",
+            # bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
+            # t1w_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/T1w_averaged.nii.gz",
+            # space_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/space-RBT_V1_T1w.nii.gz",
+            # atlas_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/RBT_atlas.nii.gz",
+            # output_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/out_test",
+            bold_path: str = "D:\\Data\\temp\\functional_process_test\\epi_bold_tra_iso1mm_2001.nii.gz",
+            t1w_path: str = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz",
+            space_path: str = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz",
+            atlas_path: str = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz",
+            output_path: str = "D:\\Data\\temp\\functional_process_test\\out46",
             skip_steps: List[str] = None,
             auto_create_output: bool = True
     ) -> Dict[str, str]:
@@ -1024,7 +1041,8 @@ if __name__ == "__main__":
     processor = FunctionalProcessorV2()
     results = processor.run(
         #skip_steps=["registration"],  # 跳过配准步骤
-        output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
+        # output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
+        output_path="D:\\Data\\temp\\functional_process_test\\out46"
     )
     print("生成的文件路径：", results)
 
