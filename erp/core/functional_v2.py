@@ -503,77 +503,236 @@ class FunctionalProcessorV2:
         #     import traceback
         #     traceback.print_exc()
         #     return None
-    def apply_bold_to_t1w(self,t1w_path: str, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str):
-        """
-        将 BOLD 文件应用到 T1w 文件
-        :argument
-                    t1w: T1w结构像（平均化）
-                    brain(applied_mask_bold): 应用了掩膜的bold
-                    space: 标准空间
-                    ac_template: 用于结构像的精确模板
-        :returns
-                    warpedmovout:
-                    fwdtransforms:
-        """
+    # def apply_bold_to_t1w(self,t1w_path: str, brain_path: str ,space_path: str, output_path: str, _ac_template_path: str):
+    #     """
+    #     将 BOLD 文件应用到 T1w 文件
+    #     :argument
+    #                 t1w: T1w结构像（平均化）
+    #                 brain(applied_mask_bold): 应用了掩膜的bold
+    #                 space: 标准空间
+    #                 ac_template: 用于结构像的精确模板
+    #     :returns
+    #                 warpedmovout:
+    #                 fwdtransforms:
+    #     """
+    #     try:
+    #         brian = ants.image_read(brain_path)
+    #         space = ants.image_read(space_path)
+    #         ac_template = ants.image_read(_ac_template_path)
+    #
+    #         brain_resampled = ants.resample_image_to_target(
+    #             image=brian,
+    #             target=space,
+    #             interp_type="linear",
+    #             verbose=False
+    #         )
+    #         brain_resampled.set_origin(space.origin)
+    #         brain_resampled.set_spacing(space.spacing)
+    #         brain_resampled.set_direction(space.direction)
+    #         print("=== 内存中 brain_resampled 空间 ===")
+    #         print("Spacing:", brain_resampled.spacing)
+    #         print("Origin:", brain_resampled.origin)
+    #         print("Direction:\n", brain_resampled.direction)
+    #         ants.image_write(brain_resampled, os.path.join(output_path, "brain_resampled.nii.gz"))
+    #         brain_resampled = ants.image_read(os.path.join(output_path, "brain_resampled.nii.gz"))
+    #         print("\n=== 从文件读回 brain_resampled 空间 ===")
+    #         print("Spacing:", brain_resampled.spacing)
+    #         print("Origin:", brain_resampled.origin)
+    #         print("Direction:\n", brain_resampled.direction)
+    #         print("\n=== 标准模板 space 空间 ===")
+    #         print("Spacing:", space.spacing)
+    #         print("Origin:", space.origin)
+    #         print("Direction:\n", space.direction)
+    #
+    #         ac_template_np = ac_template.numpy().copy()
+    #         ac_template_np[ac_template_np > 0] = 1
+    #         binary_ac_template = ants.from_numpy(ac_template_np)
+    #         binary_ac_template.set_origin(space.origin)
+    #         binary_ac_template.set_spacing(space.spacing)
+    #         binary_ac_template.set_direction(space.direction)
+    #         binary_ac_template_path = os.path.join(output_path, "binary_ac_mask.nii.gz")
+    #         ants.image_write(binary_ac_template, binary_ac_template_path)
+    #
+    #         try:
+    #             binary_ac_template_np = binary_ac_template.numpy().copy()
+    #             space_np = space.numpy().copy()
+    #             space_np *= binary_ac_template_np
+    #             space = ants.from_numpy(space_np)
+    #             space.set_origin(space.origin)
+    #             space.set_spacing(space.spacing)
+    #             space.set_direction(space.direction)
+    #             brin_space_path = os.path.join(output_path, "brain_space.nii.gz")
+    #             ants.image_write(space, brin_space_path)
+    #
+    #         except Exception as e:
+    #             self.logger.error(f"  无法将 {space_path} 应用。{e}")
+    #             import traceback
+    #             traceback.print_exc()
+    #             return None
+    #
+    #         bold_registration_rigid = ants.registration(fixed=space,
+    #                                                   moving=brain_resampled,
+    #                                                   type_of_transform='Rigid',
+    #                                                   aff_metric='CC',
+    #                                                   aff_iterations=(200,100,5),
+    #                                                     aff_shrink_factors=(4, 2, 1),
+    #                                                     aff_smoothing_sigmas=(2, 1, 0),
+    #                                                   total_sigma=0.5,
+    #                                                   verbose=True)
+    #
+    #         bold_registration = ants.registration(fixed=space,
+    #                                               moving=bold_registration_rigid,
+    #                                               type_of_transform='SyN',
+    #                                               syn_metric="mattes",
+    #                                               reg_iterations=(20,10,0),
+    #                                               flow_sigma=3.0,
+    #                                               total_sigma=0.5,
+    #                                               output_inverse_warp=True,
+    #                                               verbose=True)
+    #         warped_image = bold_registration['warpedmovout']
+    #         warped_image_path = os.path.join(output_path, "warped_image.nii.gz")
+    #         ants.image_write(warped_image, warped_image_path)
+    #         apply_warp = ants.apply_transforms(fixed=space,
+    #                                           moving=brain_resampled,
+    #                                           transformlist=bold_registration['fwdtransforms'],
+    #                                           interpolator='linear',
+    #                                           imagetype=0,
+    #                                           verbose=True)
+    #         apply_warp_path = os.path.join(output_path, "apply_warp.nii.gz")
+    #         ants.image_write(apply_warp, apply_warp_path)
+    #
+    #     except Exception as e:
+    #         self.logger.error(f"  无法将 {brain_path} 应用。{e}")
+    #         import traceback
+    #         traceback.print_exc()
+    #         return None
+    def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
+                          _ac_template_path: str):
+        import os
+        import numpy as np
         try:
-            brian = ants.image_read(brain_path)
-            space = ants.image_read(space_path)
+            # ========= 1. 读取原始图像，拆分变量：不覆盖原始模板 =========
+            brain_src = ants.image_read(brain_path)
+            # 原始标准模板（全程保留，作为配准fixed）
+            space_original = ants.image_read(space_path)
             ac_template = ants.image_read(_ac_template_path)
 
+            # ========= 2. BOLD 重采样 + 强制对齐到原始模板空间 =========
+            # 第一步：尺寸重采样
+            brain_resamp = ants.resample_image_to_target(
+                image=brain_src,
+                target=space_original,
+                interp_type="linear",
+                verbose=False
+            )
+            # 第二步：用原始模板全套空间重建（根治头信息失效）
+            brain_arr = brain_resamp.numpy().copy()
+            brain_aligned = ants.from_numpy(
+                data=brain_arr,
+                origin=space_original.origin,
+                spacing=space_original.spacing,
+                direction=space_original.direction
+            )
+            # 落地文件+重读，保证底层ITK同步
+            out_nii = os.path.join(output_path, "brain_resampled.nii.gz")
+            ants.image_write(brain_aligned, out_nii)
+            brain_final = ants.image_read(out_nii)
+
+            # ========= 3. 掩码处理（基于原始模板，不篡改空间） =========
             ac_template_np = ac_template.numpy().copy()
             ac_template_np[ac_template_np > 0] = 1
-            binary_ac_template = ants.from_numpy(ac_template_np)
-            binary_ac_template.set_origin(space.origin)
-            binary_ac_template.set_spacing(space.spacing)
-            binary_ac_template.set_direction(space.direction)
-            binary_ac_template_path = os.path.join(output_path, "binary_ac_mask.nii.gz")
-            ants.image_write(binary_ac_template, binary_ac_template_path)
+            ac_template_np = ac_template_np.astype(np.float32)
 
+            # 二值掩码，沿用原始模板空间
+            binary_ac = ants.from_numpy(
+                ac_template_np,
+                origin=space_original.origin,
+                spacing=space_original.spacing,
+                direction=space_original.direction
+            )
+            binary_path = os.path.join(output_path, "binary_ac_mask.nii.gz")
+            ants.image_write(binary_ac, binary_path)
+
+            # 叠加掩码到模板：新建变量，绝不覆盖 space_original
             try:
-                space_np = space.numpy().copy()
-                space_np *= binary_ac_template
-                space = ants.from_numpy(space_np)
-                space.set_origin(space.origin)
-                space.set_spacing(space.spacing)
-                space.set_direction(space.direction)
-                brin_space_path = os.path.join(output_path, "brain_space.nii.gz")
-                ants.image_write(space, brin_space_path)
-
+                space_np = space_original.numpy().copy().astype(np.float32)
+                space_np *= ac_template_np
+                # 带掩码的模板（仅用于中间输出，不作为配准fixed）
+                space_masked = ants.from_numpy(
+                    space_np,
+                    origin=space_original.origin,
+                    spacing=space_original.spacing,
+                    direction=space_original.direction
+                )
+                masked_path = os.path.join(output_path, "brain_space.nii.gz")
+                ants.image_write(space_masked, masked_path)
             except Exception as e:
-                self.logger.error(f"  无法将 {space_path} 应用。{e}")
+                self.logger.error(f"处理掩码模板失败：{e}")
                 import traceback
                 traceback.print_exc()
                 return None
 
-            bold_registration_rigid = ants.registration(fixed=space,
-                                                      moving=brian,
-                                                      type_of_transform='Rigid',
-                                                      aff_metric='CC',
-                                                      aff_iterations=(50,30,20,0),
-                                                      total_sigma=0.5,
-                                                      verbose=True)
+            # img_down_brain_final = ants.resample_image(
+            #     image=brain_final,
+            #     resample_params=(1.0, 1.0, 1.0),
+            #     use_voxels=False,
+            #     interp_type=0
+            # )
 
-            bold_registration = ants.registration(fixed=space,
-                                                  moving=bold_registration_rigid,
-                                                  type_of_transform='SyN',
-                                                  syn_metric="mattes",
-                                                  reg_iterations=(50,30,20,0),
-                                                  flow_sigma=3.0,
-                                                  total_sigma=0.5,
-                                                  output_inverse_warp=False,
-                                                  verbose=True)
-            warped_image = bold_registration['warpedmovout']
-            ants.image_write(warped_image, f"{output_path}bold_warpedmovout.nii.gz")
-            apply_warp = ants.apply_transforms(fixed=space,
-                                              moving=brian,
-                                              transformlist=bold_registration['fwdtransforms'],
-                                              interpolator='linear',
-                                              imagetype=0,
-                                              verbose=True)
-            ants.image_write(apply_warp, f"{output_path}apply_warp.nii.gz")
+            img_down_space_original = ants.resample_image(
+                image=space_original,
+                resample_params=(1.0, 1.0, 1.0),
+                use_voxels=False,
+                interp_type=0
+            )
+
+            # ========= 4. 配准：fixed = 原始标准模板（关键！） =========
+            # 刚性配准
+            bold_reg_rigid = ants.registration(
+                fixed=img_down_space_original,  # 使用【原始模板】，空间和BOLD完全一致space_original
+                moving=brain_final,
+                type_of_transform='Rigid',
+                aff_metric='CC',
+                aff_iterations=(200, 100, 5),
+                aff_shrink_factors=(4, 2, 1),
+                aff_smoothing_sigmas=(2, 1, 0),
+                total_sigma=0.5,
+                convergence_threshold=1e-04,
+                sampling_percentage=0.1,
+                verbose=True
+            )
+
+            # 非线性SyN配准
+            bold_reg = ants.registration(
+                fixed=img_down_space_original,
+                moving=bold_reg_rigid,
+                type_of_transform='SyN',
+                syn_metric="mattes",
+                reg_iterations=(20, 10, 0),
+                flow_sigma=3.0,
+                total_sigma=0.5,
+                convergence_threshold=1e-04,
+                sampling_percentage=0.1,
+                output_inverse_warp=False,
+                verbose=True
+            )
+
+            # ========= 5. 保存结果 =========
+            warped_img = bold_reg['warpedmovout']
+            ants.image_write(warped_img, os.path.join(output_path, "bold_warpedmovout.nii.gz"))
+
+            apply_warp = ants.apply_transforms(
+                fixed=img_down_space_original,
+                moving=brain_final,
+                transformlist=bold_reg['fwdtransforms'],
+                interpolator='linear',
+                imagetype=0,
+                verbose=True
+            )
+            ants.image_write(apply_warp, os.path.join(output_path, "apply_warp.nii.gz"))
 
         except Exception as e:
-            self.logger.error(f"  无法将 {brain_path} 应用。{e}")
+            self.logger.error(f"BOLD配准流程异常：{e}")
             import traceback
             traceback.print_exc()
             return None
@@ -817,6 +976,22 @@ class FunctionalProcessorV2:
                 print(f"DEBUG: accurate_mask_path = {accurate_mask_path}")
                 print(f"DEBUG: 文件是否存在 = {os.path.exists(accurate_mask_path) if accurate_mask_path else False}")
                 result_paths["accurate_mask"] = accurate_mask_path
+
+            if "apply_mask" not in skip_steps and result_paths["reorient_mean_bold"] and result_paths["prim_bold_mask"]:
+                print("DEBUG: 开始执行掩码应用到BOLD")
+                applied_bold_path = self._apply_mask_to_BOLD(
+                    result_paths["reorient_mean_bold"],
+                    result_paths["prim_bold_mask"],
+                    result_paths["accurate_mask"],  # 原函数第三个参数 _ac_template_path
+                    output_path  # 原函数第四个参数 output_path
+                )
+                print(f"DEBUG: applied_mask_bold_path = {applied_bold_path}")
+                print(f"DEBUG: 文件是否存在 = {os.path.exists(applied_bold_path) if applied_bold_path else False}")
+                result_paths["applied_mask_bold"] = applied_bold_path
+
+            self.apply_bold_to_t1w(
+                t1w_path, result_paths["applied_mask_bold"], space_path, output_path, result_paths["accurate_mask"]
+            )
 
             print("DEBUG: 流程结束，结果如下：")
             print(result_paths)
