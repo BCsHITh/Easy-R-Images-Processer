@@ -165,17 +165,39 @@ class FunctionalProcessorV2:
         ants.image_write(mean_bold, _mean_bold_path)
 
 
-
+        #3D
         prim_bold = ants.image_read(_mean_bold_path)
         space = ants.image_read(space_path)
         prim_bold.set_origin(space.origin)
-        prim_bold.set_spacing(prim_bold.spacing)
+        # prim_bold.set_spacing(prim_bold.spacing)#todo: test
         prim_bold.set_direction(space.direction)
 
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
         ants.image_write(prim_bold, _reorient_mean_bold_path)
+        # ----4D----
+        prim_bold_4D = ants.image_read(bold_path)
+        motion_corrected_bold_4D = ants.motion_correction(prim_bold_4D)
+
+        motion_corrected_bold_4D.set_origin(space.origin)
+        motion_corrected_bold_4D.set_direction(space.direction)
+
+        _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
+        ants.image_write(motion_corrected_bold_4D['motion_corrected_4D'],
+                         f"{output_path}motion_corrected_4D_bold.nii.gz")
 
         return _reorient_mean_bold_path
+
+    def __standardize_orientation_4D(self, _4d_path: str, space_path: str, output_path: str):
+        """
+        空间方向编码统一
+        Args:
+                space: 用于参考的标准模板
+
+        """
+        space = ants.image_read(space_path)
+
+
+
 
 
     def _get_mask_from_BOLD(self, t1w_path: str,output_path: str, _reorient_mean_bold_path:str = None) :
@@ -389,10 +411,10 @@ class FunctionalProcessorV2:
     #     except Exception as e:
     #         self.logger.error(f"  无法将 {brain_path} 应用。{e}")
     #         return None
-    
+
 
     def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
-                          _ac_template_path: str):
+                          _ac_template_path: str, _motion_corrected_bold_4d: str):
         import os
         import numpy as np
 
@@ -501,182 +523,30 @@ class FunctionalProcessorV2:
             )
             ants.image_write(apply_warp, os.path.join(output_path, "apply_warp.nii.gz"))
 
+            if(_motion_corrected_bold_4d is not None):
+                apply_warp_4d = ants.apply_transforms(
+                    fixed=img_down_space_original,
+                    moving=_motion_corrected_bold_4d,
+                    transformlist=bold_reg['fwdtransforms'],
+                    interpolator='linear',
+                    imagetype=3,
+                    verbose=True
+                )
+                ants.image_write(apply_warp_4d, os.path.join(output_path, "apply_warp_4d.nii.gz"))
+                print("已应用至4D")
+            else:
+                logging.warning("未提供运动校正后的bold文件，将使用原始bold文件进行配准")
+                print("无法应用至4D，因为文件不存在")
+
+
+
         except Exception as e:
             self.logger.error(f"BOLD配准流程异常：{e}")
             import traceback
             traceback.print_exc()
             return None
 
-#     def run(self):
-#         # ================= 配置输入路径 =================
-#         bold_path = "D:\\Data\\temp\\functional_process_test\\epi_bold_tra_iso1mm_2001.nii.gz"  # 原始 BOLD 文件
-#         t1w_path = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz"  # T1 结构像
-#         space_path = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz"  # 标准模板
-#         atlas_path = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz"  # 标准脑掩膜/图谱
-#         output_path = "D:\\Data\\temp\\functional_process_test\\out45"  # 输出目录（确保以 / 结尾）
-#         #brain_path = "D:\\Data\\temp\\functional_process_test\\brain.nii.gz"
-#
-#         # ================= 1. 文件完整性检查 =================
-#         self._file_and_dir_check(bold_path)
-#         self._file_and_dir_check(t1w_path)
-#         self._file_and_dir_check(space_path)
-#         self._file_and_dir_check(atlas_path)
-#
-#         # ================= 2. 方向统一 + 头动校正 + 时间平均 =================
-#         # 输出: reorient_mean_bold.nii.gz
-#         reorient_mean_bold_path = self._standardize_orientation(
-#             bold_path, space_path, output_path
-#         )
-#
-#         # ================= 3. 从 BOLD 提取初始掩膜 =================
-#         # 输出: prim_bold_mask.nii.gz
-#         prim_mask_path = self._get_mask_from_BOLD(
-#             t1w_path, output_path, reorient_mean_bold_path
-#         )
-#
-#         # ================= 4. 创建精确掩膜（结合 atlas + space） =================
-#         # 输出: accurate_mask.nii.gz
-#         accurate_mask_path = self._create_accurate_mask(
-#             t1w_path, prim_mask_path, space_path, atlas_path, output_path
-#         )
-#
-#         # ================= 5. 将掩膜应用到 BOLD（去颅骨） =================
-#         # 输出: applied_mask_bold.nii.gz
-#         applied_mask_bold_path = self._apply_mask_to_BOLD(
-#             reorient_mean_bold_path, prim_mask_path, accurate_mask_path, output_path
-#         )
-#
-#         # ================= 6. BOLD → 标准空间配准（Rigid + SyN） =================
-#         # 输出: bold_warpedmovout.nii.gz, apply_warp.nii.gz 等
-#         self.apply_bold_to_t1w(
-#             t1w_path, applied_mask_bold_path, space_path, output_path, accurate_mask_path
-#         )
-#
-#         self.logger.info("✅ 全部处理流程完成")
-#
-#
-#
-# FunctionalProcessorV2 = FunctionalProcessorV2()
-# FunctionalProcessorV2.run()
 
-    # def run(
-    #         self,
-    #         bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
-    #         t1w_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/T1w_averaged.nii.gz",
-    #         space_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/space-RBT_V1_T1w.nii.gz",
-    #         atlas_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/RBT_atlas.nii.gz",
-    #         output_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/out_test",
-    #         skip_steps: List[str] = None,
-    #         auto_create_output: bool = True
-    # ) -> Dict[str, str]:
-    #     """
-    #     适配 Ubuntu 路径的测试版 run() 方法
-    #     """
-    #     import os
-    #     from pathlib import Path
-    #
-    #     # 自动展开 ~ 为用户目录
-    #     bold_path = os.path.expanduser(bold_path)
-    #     t1w_path = os.path.expanduser(t1w_path)
-    #     space_path = os.path.expanduser(space_path)
-    #     atlas_path = os.path.expanduser(atlas_path)
-    #     output_path = os.path.expanduser(output_path)
-    #
-    #     # 初始化返回结果
-    #     result_paths = {
-    #         "reorient_mean_bold": None,
-    #         "prim_bold_mask": None,
-    #         "accurate_mask": None,
-    #         "applied_mask_bold": None,
-    #         "bold_warpedmovout": os.path.join(output_path, "bold_warpedmovout.nii.gz"),
-    #         "apply_warp": os.path.join(output_path, "apply_warp.nii.gz")
-    #     }
-    #
-    #     skip_steps = skip_steps or []
-    #     skip_steps = [s.lower() for s in skip_steps]
-    #
-    #     try:
-    #         if auto_create_output:
-    #             Path(output_path).mkdir(parents=True, exist_ok=True)
-    #             self.logger.info(f"✅ 输出目录已创建：{output_path}")
-    #
-    #         # 文件完整性检查
-    #         self.logger.info("===== 开始文件完整性检查 =====")
-    #         check_results = [
-    #             self._file_and_dir_check(bold_path),
-    #             self._file_and_dir_check(t1w_path),
-    #             self._file_and_dir_check(space_path),
-    #             self._file_and_dir_check(atlas_path)
-    #         ]
-    #         if not all(check_results):
-    #             self.logger.error("❌ 文件检查未通过，终止处理")
-    #             return result_paths
-    #
-    #         # 1. 方向统一 + 头动校正 + 时间平均
-    #         if "orientation" not in skip_steps:
-    #             self.logger.info("===== 开始方向统一 + 头动校正 =====")
-    #             reorient_mean_bold_path = self._standardize_orientation(
-    #                 bold_path, space_path, output_path
-    #             )
-    #             result_paths["reorient_mean_bold"] = reorient_mean_bold_path
-    #             self.logger.info(f"✅ 方向统一完成：{reorient_mean_bold_path}")
-    #         else:
-    #             self.logger.warning("⚠️ 跳过方向统一步骤")
-    #             reorient_mean_bold_path = None
-    #
-    #         # 2. 从 BOLD 提取初始掩膜
-    #         if "mask" not in skip_steps and reorient_mean_bold_path:
-    #             self.logger.info("===== 开始提取初始BOLD掩膜 =====")
-    #             prim_mask_path = self._get_mask_from_BOLD(
-    #                 t1w_path, output_path, reorient_mean_bold_path
-    #             )
-    #             result_paths["prim_bold_mask"] = prim_mask_path
-    #             self.logger.info(f"✅ 初始掩膜提取完成：{prim_mask_path}")
-    #         else:
-    #             self.logger.warning("⚠️ 跳过分初始掩膜提取步骤")
-    #             prim_mask_path = None
-    #
-    #         # 3. 创建精确掩膜
-    #         if "accurate_mask" not in skip_steps and prim_mask_path:
-    #             self.logger.info("===== 开始创建精确掩膜 =====")
-    #             accurate_mask_path = self._create_accurate_mask(
-    #                 t1w_path, prim_mask_path, space_path, atlas_path, output_path
-    #             )
-    #             result_paths["accurate_mask"] = accurate_mask_path
-    #             self.logger.info(f"✅ 精确掩膜创建完成：{accurate_mask_path}")
-    #         else:
-    #             self.logger.warning("⚠️ 跳过精确掩膜创建步骤")
-    #             accurate_mask_path = None
-    #
-    #         # 4. 应用掩膜到 BOLD
-    #         if "apply_mask" not in skip_steps and reorient_mean_bold_path and prim_mask_path and accurate_mask_path:
-    #             self.logger.info("===== 开始应用掩膜到BOLD（去颅骨） =====")
-    #             applied_mask_bold_path = self._apply_mask_to_BOLD(
-    #                 reorient_mean_bold_path, prim_mask_path, accurate_mask_path, output_path
-    #             )
-    #             result_paths["applied_mask_bold"] = applied_mask_bold_path
-    #             self.logger.info(f"✅ 掩膜应用完成：{applied_mask_bold_path}")
-    #         else:
-    #             self.logger.warning("⚠️ 跳过掩膜应用步骤")
-    #             applied_mask_bold_path = None
-    #
-    #         # 5. BOLD → 标准空间配准
-    #         if "registration" not in skip_steps and applied_mask_bold_path and accurate_mask_path:
-    #             self.logger.info("===== 开始BOLD到T1W配准 =====")
-    #             self.apply_bold_to_t1w(
-    #                 t1w_path, applied_mask_bold_path, space_path, output_path, accurate_mask_path
-    #             )
-    #             self.logger.info(
-    #                 f"✅ 配准完成，输出文件：{output_path}/bold_warpedmovout.nii.gz 和 {output_path}/apply_warp.nii.gz")
-    #         else:
-    #             self.logger.warning("⚠️ 跳过配准步骤")
-    #
-    #         self.logger.info("===== 全部处理流程完成 =====")
-    #         return result_paths
-    #
-    #     except Exception as e:
-    #         self.logger.error(f"❌ 处理过程中发生异常：{e}", exc_info=True)
-    #         return result_paths
     def run(
             self,
             # bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
@@ -688,7 +558,7 @@ class FunctionalProcessorV2:
             t1w_path: str = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz",
             space_path: str = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz",
             atlas_path: str = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz",
-            output_path: str = "D:\\Data\\temp\\functional_process_test\\out47",
+            output_path: str = "D:\\Data\\temp\\functional_process_test\\out48",
             skip_steps: List[str] = None,
             auto_create_output: bool = True
     ) -> Dict[str, str]:
@@ -800,7 +670,7 @@ if __name__ == "__main__":
     results = processor.run(
         #skip_steps=["registration"],  # 跳过配准步骤
         # output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
-        output_path="D:\\Data\\temp\\functional_process_test\\out47"
+        output_path="D:\\Data\\temp\\functional_process_test\\out48"
     )
     print("生成的文件路径：", results)
 
