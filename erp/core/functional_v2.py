@@ -134,28 +134,11 @@ class FunctionalProcessorV2:
         """
 
         prim_bold = ants.image_read(bold_path)
-        motion_corrected_bold = ants.motion_correction(prim_bold)
+        motion_correction_result = ants.motion_correction(prim_bold)
+        motion_corrected_bold = motion_correction_result['motion_corrected']
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
         #motion_corrected_bold['motion_corrected'].to_file(_motion_corrected_bold_path)
         ants.image_write(motion_corrected_bold, _motion_corrected_bold_path)
-        # motion_corrected_bold_to_np = motion_corrected_bold['motion_corrected'].numpy().copy()
-        # #motion_corrected_bold_np = motion_corrected_bold_to_np.numpy().copy()
-        # mean_bold_np = np.mean(motion_corrected_bold_to_np[:, :, :, 0:5], axis=3)
-        # mean_bold = ants.from_numpy(mean_bold_np)
-        # _mean_bold_path = os.path.join(output_path,
-        #                                "mean_bold.nii.gz")
-        # _mean_bold = ants.image_write(mean_bold, f"{output_path}mean_bold.nii.gz")  # file_2: mean_bold.nii.gz
-        #
-        #
-        # _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
-        #
-        # prim_bold = ants.image_read(_mean_bold_path)
-        # space = ants.image_read(space_path)
-        # prim_bold.set_origin(space.origin)
-        # prim_bold.set_spacing(prim_bold.spacing)
-        # prim_bold.set_direction(space.direction)
-        # _reorient_mean_bold = ants.image_write(prim_bold, f"{output_path}reorient_mean_bold.nii.gz")#file_3: reorient_mean_bold.nii.gz
-        # _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
 
         motion_corrected_bold_to_np = motion_corrected_bold.numpy().copy()
         mean_bold_np = np.mean(motion_corrected_bold_to_np[:, :, :, 0:5], axis=3)
@@ -176,8 +159,9 @@ class FunctionalProcessorV2:
         ants.image_write(prim_bold, _reorient_mean_bold_path)
         # ----4D----
         motion_corrected_4d = motion_corrected_bold  # 直接使用之前获取的 4D 图像
-        motion_corrected_4d.set_origin(space.origin)
-        motion_corrected_4d.set_direction(space.direction)
+        # motion_corrected_4d.set_origin(space.origin)
+        # motion_corrected_4d.set_direction(space.direction)
+        ants.copy_image_info(prim_bold, motion_corrected_4d)
 
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
         ants.image_write(motion_corrected_4d, _motion_corrected_bold_path)
