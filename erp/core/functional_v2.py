@@ -606,52 +606,190 @@ class FunctionalProcessorV2:
     #         import traceback
     #         traceback.print_exc()
     #         return None
+    # def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
+    #                       _ac_template_path: str):#错误流程
+    #     """
+    #     :argument
+    #             t1w: T1w结构像（平均化）
+    #             brain(applied_mask_bold): 应用了掩膜的bold
+    #             space: 标准空间
+    #             ac_template: 用于结构像的精确模板
+    #
+    #     """
+    #     import os
+    #     import numpy as np
+    #     try:
+    #         # ========= 1. 读取原始图像，拆分变量：不覆盖原始模板 =========
+    #         brain_src = ants.image_read(brain_path)
+    #         # 原始标准模板（全程保留，作为配准fixed）
+    #         space_original = ants.image_read(space_path)
+    #         ac_template = ants.image_read(_ac_template_path)
+    #
+    #         # ========= 2. BOLD 重采样 + 强制对齐到原始模板空间 =========
+    #         # 第一步：尺寸重采样
+    #         brain_resamp = ants.resample_image_to_target(
+    #             image=brain_src,
+    #             target=space_original,
+    #             interp_type="linear",
+    #             verbose=False
+    #         )
+    #         # 第二步：用原始模板全套空间重建（根治头信息失效）
+    #         brain_arr = brain_resamp.numpy().copy()
+    #         brain_aligned = ants.from_numpy(
+    #             data=brain_arr,
+    #             origin=space_original.origin,
+    #             spacing=space_original.spacing,
+    #             direction=space_original.direction
+    #         )
+    #         # 落地文件+重读，保证底层ITK同步
+    #         out_nii = os.path.join(output_path, "brain_resampled.nii.gz")
+    #         ants.image_write(brain_aligned, out_nii)
+    #         brain_final = ants.image_read(out_nii)
+    #
+    #         # ========= 3. 掩码处理（基于原始模板，不篡改空间） =========
+    #         ac_template_np = ac_template.numpy().copy()
+    #         ac_template_np[ac_template_np > 0] = 1
+    #         ac_template_np = ac_template_np.astype(np.float32)
+    #
+    #         # 二值掩码，沿用原始模板空间
+    #         binary_ac = ants.from_numpy(
+    #             ac_template_np,
+    #             origin=space_original.origin,
+    #             spacing=space_original.spacing,
+    #             direction=space_original.direction
+    #         )
+    #         binary_path = os.path.join(output_path, "binary_ac_mask.nii.gz")
+    #         ants.image_write(binary_ac, binary_path)
+    #
+    #         # 叠加掩码到模板：新建变量，绝不覆盖 space_original
+    #         try:
+    #             space_np = space_original.numpy().copy().astype(np.float32)
+    #             space_np *= ac_template_np
+    #             # 带掩码的模板（仅用于中间输出，不作为配准fixed）
+    #             space_masked = ants.from_numpy(
+    #                 space_np,
+    #                 origin=space_original.origin,
+    #                 spacing=space_original.spacing,
+    #                 direction=space_original.direction
+    #             )
+    #             masked_path = os.path.join(output_path, "brain_space.nii.gz")
+    #             ants.image_write(space_masked, masked_path)
+    #         except Exception as e:
+    #             self.logger.error(f"处理掩码模板失败：{e}")
+    #             import traceback
+    #             traceback.print_exc()
+    #             return None
+    #
+    #         img_down_brain_final = ants.resample_image(
+    #             image=brain_final,
+    #             resample_params=(1.0, 1.0, 1.0),
+    #             use_voxels=False,
+    #             interp_type=0
+    #         )
+    #
+    #         img_down_space_original = ants.resample_image(
+    #             image=space_original,
+    #             resample_params=(0.5, 0.5, 0.5),
+    #             use_voxels=False,
+    #             interp_type=0
+    #         )
+    #         print("img_down_brain_final\n")
+    #         print(img_down_brain_final.shape)
+    #         print(img_down_brain_final.spacing)
+    #         print("brain_src\n")
+    #         print(brain_src.direction)
+    #         print(brain_src.origin)
+    #         print(brain_src.spacing)
+    #         print("space\n")
+    #         print(space_original.direction)
+    #         print(space_original.origin)
+    #         print(space_original.spacing)
+    #         print("brain_aligned\n")
+    #         print(brain_aligned.direction)
+    #         print(brain_aligned.origin)
+    #         print(brain_aligned.spacing)
+    #         print("\n")
+    #
+    #
+    #
+    #
+    #         # ========= 4. 配准：fixed = 原始标准模板（关键！） =========
+    #         # 刚性配准
+    #         bold_reg_rigid = ants.registration(
+    #             fixed=img_down_space_original,  # 使用【原始模板】，空间和BOLD完全一致space_original
+    #             moving=img_down_brain_final,#brain_final
+    #             type_of_transform='Rigid',
+    #             aff_metric='mattes',
+    #             aff_iterations=(200, 100, 5),
+    #             aff_shrink_factors=(8, 4, 2),
+    #             aff_smoothing_sigmas=(3, 2, 1),
+    #             total_sigma=0.5,
+    #             # convergence_threshold=1e-04,
+    #             sampling_percentage=0.1,
+    #             verbose=True
+    #         )
+    #
+    #         # 非线性SyN配准
+    #         bold_reg = ants.registration(
+    #             fixed=img_down_space_original,
+    #             moving=brain_final,
+    #             initial_transform=bold_reg_rigid['fwdtransforms'][0],
+    #             type_of_transform='SyN',
+    #             syn_metric="mattes",
+    #             reg_iterations=(20, 10, 0),
+    #             flow_sigma=3.0,
+    #             total_sigma=0.5,
+    #             # convergence_threshold=1e-04,
+    #             sampling_percentage=0.1,
+    #             output_inverse_warp=False,
+    #             verbose=True
+    #         )
+    #
+    #         # ========= 5. 保存结果 =========
+    #         warped_img = bold_reg['warpedmovout']
+    #         ants.image_write(warped_img, os.path.join(output_path, "bold_warpedmovout.nii.gz"))
+    #
+    #         apply_warp = ants.apply_transforms(
+    #             fixed=img_down_space_original,
+    #             moving=img_down_brain_final,#brain_final
+    #             transformlist=bold_reg['fwdtransforms'],
+    #             interpolator='linear',
+    #             imagetype=0,
+    #             verbose=True
+    #         )
+    #         ants.image_write(apply_warp, os.path.join(output_path, "apply_warp.nii.gz"))
+    #
+    #     except Exception as e:
+    #         self.logger.error(f"BOLD配准流程异常：{e}")
+    #         import traceback
+    #         traceback.print_exc()
+    #         return None
+
     def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
                           _ac_template_path: str):
-        """
-        :argument
-                t1w: T1w结构像（平均化）
-                brain(applied_mask_bold): 应用了掩膜的bold
-                space: 标准空间
-                ac_template: 用于结构像的精确模板
-
-        """
         import os
         import numpy as np
+
         try:
-            # ========= 1. 读取原始图像，拆分变量：不覆盖原始模板 =========
+            # ========= 1. 读取原始图像 =========
             brain_src = ants.image_read(brain_path)
-            # 原始标准模板（全程保留，作为配准fixed）
             space_original = ants.image_read(space_path)
             ac_template = ants.image_read(_ac_template_path)
 
-            # ========= 2. BOLD 重采样 + 强制对齐到原始模板空间 =========
-            # 第一步：尺寸重采样
-            brain_resamp = ants.resample_image_to_target(
+            # ========= 2. 直接将 BOLD 重采样到标准模板空间（不再手动重建）=========
+            brain_final = ants.resample_image_to_target(
                 image=brain_src,
                 target=space_original,
-                interp_type="linear",
+                interp_type="bSpline",
                 verbose=False
             )
-            # 第二步：用原始模板全套空间重建（根治头信息失效）
-            brain_arr = brain_resamp.numpy().copy()
-            brain_aligned = ants.from_numpy(
-                data=brain_arr,
-                origin=space_original.origin,
-                spacing=space_original.spacing,
-                direction=space_original.direction
-            )
-            # 落地文件+重读，保证底层ITK同步
-            out_nii = os.path.join(output_path, "brain_resampled.nii.gz")
-            ants.image_write(brain_aligned, out_nii)
-            brain_final = ants.image_read(out_nii)
+            # 此时 brain_final 已拥有与 space_original 完全一致的空间信息（原点、间距、方向）
 
-            # ========= 3. 掩码处理（基于原始模板，不篡改空间） =========
+            # ========= 3. 生成掩码并应用到模板（仅用于中间输出，不改变原始模板） =========
             ac_template_np = ac_template.numpy().copy()
             ac_template_np[ac_template_np > 0] = 1
             ac_template_np = ac_template_np.astype(np.float32)
 
-            # 二值掩码，沿用原始模板空间
             binary_ac = ants.from_numpy(
                 ac_template_np,
                 origin=space_original.origin,
@@ -661,11 +799,9 @@ class FunctionalProcessorV2:
             binary_path = os.path.join(output_path, "binary_ac_mask.nii.gz")
             ants.image_write(binary_ac, binary_path)
 
-            # 叠加掩码到模板：新建变量，绝不覆盖 space_original
             try:
                 space_np = space_original.numpy().copy().astype(np.float32)
                 space_np *= ac_template_np
-                # 带掩码的模板（仅用于中间输出，不作为配准fixed）
                 space_masked = ants.from_numpy(
                     space_np,
                     origin=space_original.origin,
@@ -680,62 +816,58 @@ class FunctionalProcessorV2:
                 traceback.print_exc()
                 return None
 
+            # ========= 4. 统一下采样到 0.5 mm iso =========
             img_down_brain_final = ants.resample_image(
-                image=brain_final,
-                resample_params=(1.0, 1.0, 1.0),
+                brain_final,
+                resample_params=(0.5, 0.5, 0.5),
                 use_voxels=False,
-                interp_type=0
+                interp_type=1  # 线性插值
             )
 
             img_down_space_original = ants.resample_image(
-                image=space_original,
+                space_original,
                 resample_params=(0.5, 0.5, 0.5),
                 use_voxels=False,
-                interp_type=0
+                interp_type=1
             )
 
-
-
-
-            # ========= 4. 配准：fixed = 原始标准模板（关键！） =========
+            # ========= 5. 配准（注意：moving 使用下采样后的图像以保证空间一致性） =========
             # 刚性配准
             bold_reg_rigid = ants.registration(
-                fixed=img_down_space_original,  # 使用【原始模板】，空间和BOLD完全一致space_original
-                moving=img_down_brain_final,#brain_final
+                fixed=img_down_space_original,
+                moving=img_down_brain_final,  # 统一使用下采样后的图像
                 type_of_transform='Rigid',
                 aff_metric='mattes',
                 aff_iterations=(200, 100, 5),
                 aff_shrink_factors=(8, 4, 2),
                 aff_smoothing_sigmas=(3, 2, 1),
                 total_sigma=0.5,
-                # convergence_threshold=1e-04,
                 sampling_percentage=0.1,
                 verbose=True
             )
 
-            # 非线性SyN配准
+            # 非线性 SyN 配准（同样使用下采样图像，避免原点微移问题）
             bold_reg = ants.registration(
                 fixed=img_down_space_original,
-                moving=brain_final,
+                moving=img_down_brain_final,  # 改为下采样图像
                 initial_transform=bold_reg_rigid['fwdtransforms'][0],
-                type_of_transform='SyN',
+                type_of_transform='SyNOnly',
                 syn_metric="mattes",
-                reg_iterations=(20, 10, 0),
+                reg_iterations=(20, 10, 0),  # 建议后续调大迭代次数，此处保留原样
                 flow_sigma=3.0,
                 total_sigma=0.5,
-                # convergence_threshold=1e-04,
                 sampling_percentage=0.1,
                 output_inverse_warp=False,
                 verbose=True
             )
 
-            # ========= 5. 保存结果 =========
+            # ========= 6. 保存结果 =========
             warped_img = bold_reg['warpedmovout']
             ants.image_write(warped_img, os.path.join(output_path, "bold_warpedmovout.nii.gz"))
 
             apply_warp = ants.apply_transforms(
                 fixed=img_down_space_original,
-                moving=img_down_brain_final,#brain_final
+                moving=img_down_brain_final,  # 与配准时使用的 moving 完全一致
                 transformlist=bold_reg['fwdtransforms'],
                 interpolator='linear',
                 imagetype=0,
