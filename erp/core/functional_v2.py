@@ -158,7 +158,7 @@ class FunctionalProcessorV2:
         print(f"DEBUG: space origin = {space.origin}")
 
         prim_bold.set_origin(space.origin)
-        # prim_bold.set_spacing(prim_bold.spacing)#todo: test
+        prim_bold.set_spacing(prim_bold.spacing)#todo: test
         prim_bold.set_direction(space.direction)
 
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
@@ -530,7 +530,7 @@ class FunctionalProcessorV2:
 
             _motion_corrected_bold_4d = ants.image_read(_motion_corrected_bold_4d_path)
 
-            if(_motion_corrected_bold_4d is not None):
+            if _motion_corrected_bold_4d_path and os.path.exists(_motion_corrected_bold_4d_path):
                 apply_warp_4d = ants.apply_transforms(
                     fixed=img_down_space_original,
                     moving=_motion_corrected_bold_4d,
@@ -565,7 +565,7 @@ class FunctionalProcessorV2:
             t1w_path: str = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz",
             space_path: str = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz",
             atlas_path: str = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz",
-            output_path: str = "D:\\Data\\temp\\functional_process_test\\out48",
+            output_path: str = "D:\\Data\\temp\\functional_process_test\\out49",
             skip_steps: List[str] = None,
             auto_create_output: bool = True
     ) -> Dict[str, str]:
@@ -683,7 +683,7 @@ if __name__ == "__main__":
     results = processor.run(
         #skip_steps=["registration"],  # 跳过配准步骤
         # output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
-        output_path="D:\\Data\\temp\\functional_process_test\\out48"
+        output_path="D:\\Data\\temp\\functional_process_test\\out49"
     )
     print("生成的文件路径：", results)
 
