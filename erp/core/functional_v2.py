@@ -121,7 +121,7 @@ class FunctionalProcessorV2:
 
 
 
-    def _standardize_orientation(self, bold_path: str, space_path: str ,output_path: str) -> str:
+    def _standardize_orientation(self, bold_path: str, space_path: str ,output_path: str) -> Tuple[str, str]:
         """
         空间方向编码统一
         Args:   prim_bold: 原始 bold 文件
@@ -151,6 +151,12 @@ class FunctionalProcessorV2:
         #3D
         prim_bold = ants.image_read(_mean_bold_path)
         space = ants.image_read(space_path)
+
+        print(f"DEBUG: prim_bold dimension = {prim_bold.dimension}")
+        print(f"DEBUG: space dimension = {space.dimension}")
+        print(f"DEBUG: prim_bold origin = {prim_bold.origin}")
+        print(f"DEBUG: space origin = {space.origin}")
+
         prim_bold.set_origin(space.origin)
         # prim_bold.set_spacing(prim_bold.spacing)#todo: test
         prim_bold.set_direction(space.direction)
@@ -158,15 +164,33 @@ class FunctionalProcessorV2:
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
         ants.image_write(prim_bold, _reorient_mean_bold_path)
         # ----4D----
-        motion_corrected_4d = motion_corrected_bold  # 直接使用之前获取的 4D 图像
-        # motion_corrected_4d.set_origin(space.origin)
-        # motion_corrected_4d.set_direction(space.direction)
-        ants.copy_image_info(prim_bold, motion_corrected_4d)
+        # motion_corrected_4d = motion_corrected_bold  # 直接使用之前获取的 4D 图像
+        # # motion_corrected_4d.set_origin(space.origin)
+        # # motion_corrected_4d.set_direction(space.direction)
+        # ants.copy_image_info(prim_bold, motion_corrected_4d)
+        #
+        # _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
+        # ants.image_write(motion_corrected_4d, _motion_corrected_bold_path)
+        motion_corrected_4d = motion_corrected_bold
+        print(f"DEBUG: motion_corrected_4d dimension = {motion_corrected_4d.dimension}")
+        print(f"DEBUG: motion_corrected_4d origin = {motion_corrected_4d.origin}")
 
-        _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
-        ants.image_write(motion_corrected_4d, _motion_corrected_bold_path)
+        # 为4D图像扩展origin（添加时间维度的origin值，通常设为0.0）
+        origin_4d = list(space.origin) + [0.0]
+        motion_corrected_4d.set_origin(tuple(origin_4d))
 
-        return _reorient_mean_bold_path
+        # 扩展direction矩阵 - 修复格式问题
+        direction_4x4 = np.eye(4)
+        direction_3x3 = np.array(space.direction).reshape(3, 3)
+        direction_4x4[:3, :3] = direction_3x3
+
+        # ANTsPy需要特定的direction格式：必须是list of lists或2D array
+        motion_corrected_4d.set_direction(direction_4x4.tolist())
+
+        _motion_corrected_4d_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
+        ants.image_write(motion_corrected_4d, _motion_corrected_4d_path)
+
+        return _reorient_mean_bold_path, _motion_corrected_4d_path
 
     def __standardize_orientation_4D(self, _4d_path: str, space_path: str, output_path: str):
         """
@@ -395,7 +419,7 @@ class FunctionalProcessorV2:
 
 
     def apply_bold_to_t1w(self, t1w_path: str, brain_path: str, space_path: str, output_path: str,
-                          _ac_template_path: str, _motion_corrected_bold_4d: str):
+                          _ac_template_path: str, _motion_corrected_bold_4d_path: str):
         import os
         import numpy as np
 
@@ -504,6 +528,8 @@ class FunctionalProcessorV2:
             )
             ants.image_write(apply_warp, os.path.join(output_path, "apply_warp.nii.gz"))
 
+            _motion_corrected_bold_4d = ants.image_read(_motion_corrected_bold_4d_path)
+
             if(_motion_corrected_bold_4d is not None):
                 apply_warp_4d = ants.apply_transforms(
                     fixed=img_down_space_original,
@@ -562,6 +588,7 @@ class FunctionalProcessorV2:
             "prim_bold_mask": None,
             "accurate_mask": None,
             "applied_mask_bold": None,
+            "motion_corrected_4d": None,
         }
 
         skip_steps = skip_steps or []
@@ -575,13 +602,13 @@ class FunctionalProcessorV2:
             # 1. 方向统一
             if "orientation" not in skip_steps:
                 print("DEBUG: 开始方向统一")
-                reorient_mean_bold_path = self._standardize_orientation(
+                reorient_mean_bold_path, motion_corrected_4d_path = self._standardize_orientation(
                     bold_path, space_path, output_path
                 )
                 print(f"DEBUG: reorient_mean_bold_path = {reorient_mean_bold_path}")
-                print(
-                    f"DEBUG: 文件是否存在 = {os.path.exists(reorient_mean_bold_path) if reorient_mean_bold_path else False}")
+                print(f"DEBUG: motion_corrected_4d_path = {motion_corrected_4d_path}")
                 result_paths["reorient_mean_bold"] = reorient_mean_bold_path
+                result_paths["motion_corrected_4d"] = motion_corrected_4d_path  # 添加到结果中
 
             # 2. 提取掩码
             if "mask" not in skip_steps and result_paths["reorient_mean_bold"]:
@@ -616,7 +643,12 @@ class FunctionalProcessorV2:
                 result_paths["applied_mask_bold"] = applied_bold_path
 
             self.apply_bold_to_t1w(
-                t1w_path, result_paths["applied_mask_bold"], space_path, output_path, result_paths["accurate_mask"]
+                t1w_path,
+                result_paths["applied_mask_bold"],
+                space_path,
+                output_path,
+                result_paths["accurate_mask"],
+                result_paths.get("motion_corrected_4d")  # 添加这个参数
             )
 
             print("DEBUG: 流程结束，结果如下：")
