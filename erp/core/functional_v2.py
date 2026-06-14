@@ -136,8 +136,8 @@ class FunctionalProcessorV2:
         prim_bold = ants.image_read(bold_path)
         motion_corrected_bold = ants.motion_correction(prim_bold)
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_bold.nii.gz")
-        motion_corrected_bold['motion_corrected'].to_file(_motion_corrected_bold_path)
-
+        #motion_corrected_bold['motion_corrected'].to_file(_motion_corrected_bold_path)
+        ants.image_write(motion_corrected_bold, _motion_corrected_bold_path)
         # motion_corrected_bold_to_np = motion_corrected_bold['motion_corrected'].numpy().copy()
         # #motion_corrected_bold_np = motion_corrected_bold_to_np.numpy().copy()
         # mean_bold_np = np.mean(motion_corrected_bold_to_np[:, :, :, 0:5], axis=3)
@@ -157,7 +157,7 @@ class FunctionalProcessorV2:
         # _reorient_mean_bold = ants.image_write(prim_bold, f"{output_path}reorient_mean_bold.nii.gz")#file_3: reorient_mean_bold.nii.gz
         # _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
 
-        motion_corrected_bold_to_np = motion_corrected_bold['motion_corrected'].numpy().copy()
+        motion_corrected_bold_to_np = motion_corrected_bold.numpy().copy()
         mean_bold_np = np.mean(motion_corrected_bold_to_np[:, :, :, 0:5], axis=3)
         mean_bold = ants.from_numpy(mean_bold_np)
 
