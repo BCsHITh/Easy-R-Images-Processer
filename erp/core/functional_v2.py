@@ -175,15 +175,12 @@ class FunctionalProcessorV2:
         _reorient_mean_bold_path = os.path.join(output_path, "reorient_mean_bold.nii.gz")
         ants.image_write(prim_bold, _reorient_mean_bold_path)
         # ----4D----
-        prim_bold_4D = ants.image_read(bold_path)
-        motion_corrected_bold_4D = ants.motion_correction(prim_bold_4D)
-
-        motion_corrected_bold_4D.set_origin(space.origin)
-        motion_corrected_bold_4D.set_direction(space.direction)
+        motion_corrected_4d = motion_corrected_bold  # 直接使用之前获取的 4D 图像
+        motion_corrected_4d.set_origin(space.origin)
+        motion_corrected_4d.set_direction(space.direction)
 
         _motion_corrected_bold_path = os.path.join(output_path, "motion_corrected_4D_bold.nii.gz")
-        ants.image_write(motion_corrected_bold_4D['motion_corrected_4D'],
-                         f"{output_path}motion_corrected_4D_bold.nii.gz")
+        ants.image_write(motion_corrected_4d, _motion_corrected_bold_path)
 
         return _reorient_mean_bold_path
 
