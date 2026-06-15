@@ -556,16 +556,16 @@ class FunctionalProcessorV2:
 
     def run(
             self,
-            # bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
-            # t1w_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/T1w_averaged.nii.gz",
-            # space_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/space-RBT_V1_T1w.nii.gz",
-            # atlas_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/RBT_atlas.nii.gz",
-            # output_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/out_test",
-            bold_path: str = "D:\\Data\\temp\\functional_process_test\\epi_bold_tra_iso1mm_2001.nii.gz",
-            t1w_path: str = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz",
-            space_path: str = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz",
-            atlas_path: str = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz",
-            output_path: str = "D:\\Data\\temp\\functional_process_test\\out49",
+            bold_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/epi_bold_tra_iso1mm_2001.nii.gz",
+            t1w_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/T1w_averaged.nii.gz",
+            space_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/space-RBT_V1_T1w.nii.gz",
+            atlas_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/RBT_atlas.nii.gz",
+            output_path: str = "~/project/Easy-R-Images-Processer/test_antsimages/out_test",
+            # bold_path: str = "D:\\Data\\temp\\functional_process_test\\epi_bold_tra_iso1mm_2001.nii.gz",
+            # t1w_path: str = "D:\\Data\\temp\\functional_process_test\\T1w_averaged.nii.gz",
+            # space_path: str = "D:\\Data\\temp\\functional_process_test\\space-RBT_V1_T1w.nii.gz",
+            # atlas_path: str = "D:\\Data\\temp\\functional_process_test\\RBT_atlas.nii.gz",
+            # output_path: str = "D:\\Data\\temp\\functional_process_test\\out49",
             skip_steps: List[str] = None,
             auto_create_output: bool = True
     ) -> Dict[str, str]:
@@ -682,8 +682,8 @@ if __name__ == "__main__":
     processor = FunctionalProcessorV2()
     results = processor.run(
         #skip_steps=["registration"],  # 跳过配准步骤
-        # output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
-        output_path="D:\\Data\\temp\\functional_process_test\\out49"
+        output_path="~/project/Easy-R-Images-Processer/test_antsimages/out_test"  # 自定义输出目录
+        # output_path="D:\\Data\\temp\\functional_process_test\\out49"
     )
     print("生成的文件路径：", results)
 
